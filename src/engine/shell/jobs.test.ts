@@ -639,9 +639,17 @@ describe("processes in ps, top, kill, pkill (B10)", () => {
 });
 
 describe("reload, and panel actions (B11, B15)", () => {
-  it("a reload ends every job: a new engine has none", async () => {
-    await sh.run("sleep 50 &");
-    const saved = sh.store.get(SAVE_KEY) as string;
+  it("a reload ends every job: the old engine ends them, a new engine has none", async () => {
+    const old = sh;
+    await old.run("sleep 50 &");
+    expect((await old.run("jobs")).out).toContain("sleep 50");
+    expect(old.clock.pending()).toBeGreaterThan(0);
+    const saved = old.store.get(SAVE_KEY) as string;
+    // The teardown of the old engine is the one a reload does (B15): SIGKILL, no notice.
+    await old.engine.lock();
+    expect((await old.run("jobs")).out).toBe("");
+    expect((await old.run("ps")).out).not.toContain("sleep");
+    expect(old.clock.pending()).toBe(0);
     restore();
     const again = await openShell({ saved });
     expect((await again.run("jobs")).out).toBe("");
@@ -780,5 +788,55 @@ describe("each shell has its own job table (B9, B14)", () => {
   it("a pipeline stage shares the table of its shell", async () => {
     await sh.run("sleep 50 &");
     expect((await sh.run("jobs | cat")).out).toContain("sleep 50 &");
+  });
+});
+
+describe("limits on processes and done jobs (G-SEC-1)", () => {
+  it("stops a fork bomb at the cap, keeps the page working, and pkill ends the rest", async () => {
+    await sh.run("f(){ f|f& };f");
+    await new Promise((r) => setTimeout(r, 200));
+    expect((await sh.run("echo alive")).out).toBe("alive\n");
+    expect((await sh.run("ps | wc -l")).out.trim()).toBe("1001");
+    await sh.run("pkill -9 bash");
+    await new Promise((r) => setTimeout(r, 300));
+    expect(Number((await sh.run("ps | wc -l")).out.trim())).toBeLessThan(10);
+    expect((await sh.run("echo again")).out).toBe("again\n");
+  });
+
+  it("does not start a command past the cap: message on stderr, status 254, the input goes on", async () => {
+    const r = await sh.run(
+      "for i in $(seq 1 1100); do sleep 100 & done; (true); echo status=$?; echo after",
+    );
+    expect(r.err).toContain("bash: fork: Resource temporarily unavailable\n");
+    expect(r.out).toBe("status=254\nafter\n");
+    expect((await sh.run("echo alive")).out).toBe("alive\n");
+    await sh.run("pkill -9 sleep");
+    expect((await sh.run("(true); echo $?")).out).toBe("0\n");
+  });
+
+  it("keeps at most 100 done jobs in a script that runs true & 10000 times", async () => {
+    await sh.run(
+      "printf '%s\\n' 'for i in $(seq 1 10000); do true & done; wait; jobs | wc -l' > s.sh",
+    );
+    const r = await sh.run("bash s.sh");
+    expect(Number(r.out.trim())).toBeLessThanOrEqual(100);
+  });
+});
+
+describe("unlock with a wrong password (B15)", () => {
+  it("ends no job and closes no nested shell", async () => {
+    await sh.run("sleep 50 &");
+    await sh.run("bash");
+    expect(await sh.engine.unlock("wrong")).toBeNull();
+    expect((await sh.run("jobs")).out).toBe("");
+    expect(sh.engine.notices().length).toBe(0);
+    await sh.run("exit");
+    expect((await sh.run("jobs")).out).toContain("sleep 50");
+  });
+
+  it("a right password ends the jobs", async () => {
+    await sh.run("sleep 50 &");
+    expect(await sh.engine.unlock("ahoy-captain")).not.toBeNull();
+    expect((await sh.run("jobs")).out).toBe("");
   });
 });

@@ -22,6 +22,7 @@ import {
   termCols,
 } from "./shell/context";
 import { Interp } from "./shell/interp";
+import { LIM } from "./shell/limits";
 import { Job, jobLine } from "./shell/jobs";
 import type { JobTable } from "./shell/jobs";
 import type { JobNotice } from "./shell/jobs";
@@ -156,9 +157,24 @@ const DSUB = [
   "version",
 ];
 
-/** B16 (a): shown once per page load, before the first keyboard wait of a prompt command. */
-const keyboardHint = (cmd: string): string =>
-  `port-penguin: ${cmd || "the command"} is reading the keyboard. Type input and press Enter; Ctrl-D ends the input, Ctrl-C stops ${cmd || "it"}.`;
+/**
+ * B16 (a): shown once per page load for each mode, before the first keyboard
+ * wait of a prompt command. Line mode needs Enter; character mode returns on
+ * the keys (A1).
+ */
+const keyboardHint = (
+  cmd: string,
+  mode: "line" | "char",
+  count: number,
+): string => {
+  const name = cmd || "the command";
+  const stop = cmd || "it";
+  const head = `port-penguin: ${name} is reading the keyboard.`;
+  if (mode === "line")
+    return `${head} Type input and press Enter; Ctrl-D ends the input, Ctrl-C stops ${stop}.`;
+  const keys = count === 1 ? "Press a key" : `Press ${count} keys`;
+  return `${head} ${keys}; Ctrl-C stops ${stop}.`;
+};
 const NOT_FOUND_HINT = "Type help to see what this terminal knows.";
 
 /** The prompt shell: cwd, `oldpwd`, and `$?` live in the saved state (D13). */
@@ -250,12 +266,19 @@ export function createEngine(opts: EngineOptions): Engine {
   interp.output = opts.onOutput;
   // B4, B16: a read of the keyboard goes to the terminal. The first one of a
   // command typed at the prompt carries the hint (once per page load).
-  let keyboardHintShown = false;
+  // Line mode and character mode each have a flag; a read of 0 keys waits for nothing.
+  const hintShown = { line: false, char: false };
   interp.reader = (req, who) => {
     if (!opts.onRead) return Promise.resolve(null);
-    if (who.prompt && !keyboardHintShown) {
-      keyboardHintShown = true;
-      req = { ...req, hint: keyboardHint(who.cmd) };
+    // `read -n 3` asks for one key at a time: `keys` is the 3.
+    const count = req.mode === "char" ? (req.keys ?? req.count ?? 1) : 0;
+    if (
+      who.prompt &&
+      !hintShown[req.mode] &&
+      !(req.mode === "char" && count < 1)
+    ) {
+      hintShown[req.mode] = true;
+      req = { ...req, hint: keyboardHint(who.cmd, req.mode, count) };
     }
     return opts.onRead({ ...req, cmd: who.cmd });
   };
@@ -313,7 +336,8 @@ export function createEngine(opts: EngineOptions): Engine {
   /** Moves what jobs did since the last input into the check of the input that starts. */
   function takePending(task: Ctx): void {
     if (pendingTask.segs.length) {
-      task.segs.push(...pendingTask.segs);
+      const room = Math.max(0, LIM.segs - task.segs.length);
+      task.segs.push(...pendingTask.segs.slice(0, room));
       pendingTask.segs = [];
     }
     if (pendingTask.allOut) {
@@ -498,6 +522,37 @@ export function createEngine(opts: EngineOptions): Engine {
     s.options = nul(c.options);
   }
 
+  /**
+   * G-SEC-1: clears the `.bashrc` start marker when `jobs` have all ended, or
+   * 2 s of real time (`performance.now()`) after the foreground part ended.
+   */
+  function holdMark(jobs: Job[], setMark: (on: boolean) => void): void {
+    if (!jobs.length) {
+      setMark(false);
+      return;
+    }
+    const end = performance.now() + 2000;
+    let cleared = false;
+    const clear = (): void => {
+      if (cleared) return;
+      cleared = true;
+      clearTimeout(timer);
+      setMark(false);
+    };
+    const check = (): void => {
+      if (performance.now() >= end || jobs.every((j) => j.state === "done"))
+        clear();
+    };
+    const timer = setTimeout(clear, 2000);
+    const watch = (j: Job): void => {
+      j.onChange(() => {
+        if (j.state === "done") check();
+        else watch(j);
+      });
+    };
+    for (const j of jobs) watch(j);
+  }
+
   /** Runs `~/.bashrc` silently under the D19 guard. Gives the dim line, if any. */
   async function runRc(): Promise<OutLine[]> {
     rcDone = true;
@@ -534,7 +589,8 @@ export function createEngine(opts: EngineOptions): Engine {
       } catch (e) {
         reason = e instanceof Error ? e.message : "error";
       }
-      setMark(false);
+      // G-SEC-1: the marker stays while the jobs of `~/.bashrc` run, for 2 s of real time at most.
+      holdMark(shell.jobs.active(), setMark);
     }
     fg = null;
     rcOwned = nul();
@@ -1057,10 +1113,11 @@ export function createEngine(opts: EngineOptions): Engine {
     },
 
     async unlock(password: string) {
+      // A wrong password changes nothing: it ends no job and closes no shell (B15).
+      if (sha256(password) !== HINT_HASH) return null;
       await endJobs("KILL");
       closeNested();
       use();
-      if (sha256(password) !== HINT_HASH) return null;
       s.unlocked = true;
       persist();
       return [

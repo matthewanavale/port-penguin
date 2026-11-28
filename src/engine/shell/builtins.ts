@@ -1529,11 +1529,17 @@ const read: Builtin = async (sh, argv, io) => {
   if (tty) src.announce(sh);
   if (prompt && io.in.tty) io.err.write(prompt);
   // B4: `-s` turns the echo off, `-e` uses the line editor, `-t` ends the wait.
-  const saved = { echo: src.echo, edit: src.edit, signal: src.signal };
+  const saved = {
+    echo: src.echo,
+    edit: src.edit,
+    signal: src.signal,
+    keys: src.keys,
+  };
   let timer: number | null = null;
   const ac = new AbortController();
   if (tty && silent) src.echo = false;
   if (tty && edit) src.edit = true;
+  if (tty && nchars >= 0) src.keys = nchars;
   if (timeout !== null && timeout > 0) {
     src.signal = ac.signal;
     timer = getClock().setTimer(timeout * 1000, () => ac.abort());
@@ -1596,6 +1602,7 @@ const read: Builtin = async (sh, argv, io) => {
     src.echo = saved.echo;
     src.edit = saved.edit;
     src.signal = saved.signal;
+    src.keys = saved.keys;
     if (timer !== null) getClock().clearTimer(timer);
   }
   // `-t`: the time ran out (bash gives a status above 128); a signal with a trap ends the read too.

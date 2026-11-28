@@ -59,6 +59,8 @@ export interface ReadRequest {
   echo: boolean;
   /** `read -e`: the game line editor, with history off (B4). */
   edit?: boolean;
+  /** `read -n N`, `-N N`: how many keys the command takes at most (B16a hint). */
+  keys?: number;
   /** Set when the terminal shows a learner hint before it waits (B16a). */
   hint?: string;
   /** The command that waits (the live region names it, B17). */
@@ -181,6 +183,8 @@ export class Input {
   echo = true;
   /** `read -e`: the terminal uses the game line editor (B4). */
   edit = false;
+  /** `read -n N` and `-N N`: how many keys the read takes at most (the B16 hint says it). */
+  keys: number | undefined;
   /** `read -t`: aborts the wait of a read when its time is over. */
   signal: AbortSignal | undefined;
   /** True once the feed gave its end. */

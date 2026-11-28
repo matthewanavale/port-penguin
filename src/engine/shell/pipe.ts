@@ -88,8 +88,8 @@ export class Pipe {
 
   /**
    * Takes up to `max` characters; waits while the pipe is empty and a writer
-   * is open. Gives null at the end of input. A pending signal that has a trap
-   * ends the wait with an empty string.
+   * is open. Gives null at the end of input (or when `signal` aborts). A signal
+   * that has a trap runs the trap, and the wait goes on.
    */
   async read(
     sh: Proc | undefined,
@@ -113,7 +113,8 @@ export class Pipe {
       if (this.writers === 0) return null;
       if (signal?.aborted) return null;
       await this.block(sh, signal);
-      if (sh && sh.signals.length) return null;
+      // G-COR-1: a trapped signal runs its trap, and the read goes on waiting.
+      if (sh && sh.signals.length) await sh.dispatchSignals();
       if (signal?.aborted) return null;
     }
   }

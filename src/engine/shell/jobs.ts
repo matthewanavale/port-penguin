@@ -2,6 +2,7 @@
 // or that Ctrl-Z took from the foreground. The table keeps the job numbers, the
 // states, the notices for the next prompt, and `$!`. The scheduler (sched.ts)
 // sends the signals; the builtins (builtins.ts) read and change the table.
+import { LIM } from "./limits";
 import type { Proc, Run } from "./proc";
 
 export type JobState = "running" | "stopped" | "done";
@@ -134,13 +135,43 @@ export class Job {
     this.sig = sig;
     for (const p of this.procs) p.ended = true;
     this.changed();
+    // G-SEC-1: a table that prints no notices keeps only the newest done jobs.
+    if (!this.notify) this.table?.doneQuiet(this);
     this.onDone?.();
   }
 }
 
 /** The jobs of one shell: the prompt shell, a nested shell, a subshell, or a script (B9, B14). */
 export class JobTable {
-  jobs: Job[] = [];
+  private list: Job[] = [];
+  /** The job numbers in use, and the lowest number that may be free (G-SEC-1). */
+  private used = new Set<number>();
+  private lowFree = 1;
+  private stale = false;
+  /** Done jobs of a quiet table, oldest first (G-SEC-1). */
+  private quiet: Job[] = [];
+
+  get jobs(): Job[] {
+    return this.list;
+  }
+  set jobs(v: Job[]) {
+    this.list = v;
+    this.stale = true;
+  }
+
+  /** Keeps at most `LIM.doneJobs` done jobs of jobs that print no notice. */
+  doneQuiet(job: Job): void {
+    this.quiet.push(job);
+    while (this.quiet.length > LIM.doneJobs) {
+      const old = this.quiet.shift() as Job;
+      const i = this.list.indexOf(old);
+      if (i < 0) continue;
+      this.list.splice(i, 1);
+      this.used.delete(old.n);
+      if (old.n < this.lowFree) this.lowFree = old.n;
+    }
+  }
+
   /** Jobs that `disown` took away: they still end with the shell (B11). */
   away: Job[] = [];
   private clock = 0;
@@ -154,9 +185,16 @@ export class JobTable {
   extra: JobNotice[] = [];
 
   add(job: Job): Job {
-    // The lowest number that is free, as bash does.
-    let n = 1;
-    while (this.jobs.some((j) => j.n === n)) n++;
+    // The lowest number that is free, as bash does (no scan of the table).
+    if (this.stale) {
+      this.used = new Set(this.list.map((j) => j.n));
+      this.lowFree = 1;
+      this.stale = false;
+    }
+    let n = this.lowFree;
+    while (this.used.has(n)) n++;
+    this.used.add(n);
+    this.lowFree = n + 1;
     job.n = n;
     job.table = this;
     this.registry?.add(this);
@@ -172,6 +210,7 @@ export class JobTable {
   /** Forgets every job and starts the numbers again at 1. */
   clear(): void {
     this.jobs = [];
+    this.quiet = [];
     this.away = [];
     this.warned = -1;
     this.extra = [];

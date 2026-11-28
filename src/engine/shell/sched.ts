@@ -90,6 +90,9 @@ export class Sched {
     if (max >= this.nextPid) this.nextPid = max + 1;
   }
 
+  /** G-SEC-1: how many counted (spawned) processes are alive. */
+  live = 0;
+
   allocPid(): number {
     return this.nextPid++;
   }

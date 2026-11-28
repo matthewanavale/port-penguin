@@ -315,3 +315,23 @@ describe("the Phase C gaps (B4, B26)", () => {
     expect((await r.result).out).toBe("a=142\nb=later\n");
   });
 });
+
+describe("a trapped signal during a pipe read (G-COR-1)", () => {
+  it.each([
+    ["cat", "cat; echo end"],
+    ["read", "read x; echo got=$x; echo end"],
+  ])("runs the trap and the %s goes on waiting", async (_name, reader) => {
+    await sh.run(
+      `{ trap '' USR1; sleep 2; echo data; } | { trap 'echo caught' USR1; ${reader}; } &`,
+    );
+    await sh.advance(500);
+    await sh.run("kill -USR1 %1");
+    await sh.advance(10);
+    expect(sh.sofar()).toContain("caught\n");
+    expect(sh.sofar()).not.toContain("end");
+    await sh.advance(2000);
+    const out = sh.sofar();
+    expect(out).toContain("end\n");
+    expect(out.indexOf("caught")).toBeLessThan(out.indexOf("end"));
+  });
+});

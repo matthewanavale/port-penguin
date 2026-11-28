@@ -41,6 +41,8 @@ import {
   LIM,
   LimitStop,
   NestStop,
+  ForkFail,
+  forkMessage,
   isStackOverflow,
   limitFromError,
   nestMessage,
@@ -271,7 +273,16 @@ export class Proc {
   /** The process id (B10). The processes of the prompt shell take none until a job needs one. */
   pid: number;
   /** True once the process ended: `ps` and signals skip it. */
-  ended = false;
+  private _ended = false;
+  /** True for a spawned process: it counts against the process cap (G-SEC-1). */
+  private counted = false;
+  get ended(): boolean {
+    return this._ended;
+  }
+  set ended(v: boolean) {
+    if (this.counted && v !== this._ended) this.interp.sched.live += v ? -1 : 1;
+    this._ended = v;
+  }
   /** B9: a stopped process waits at its next safe point until SIGCONT. */
   held = false;
   private resumers: (() => void)[] = [];
@@ -407,11 +418,15 @@ export class Proc {
         : "command substitution";
       throw new NestStop(name, LIM.depth);
     }
+    // G-SEC-1: the cap on live processes (as `ulimit -u`).
+    if (this.interp.sched.live >= LIM.procs) throw new ForkFail();
     // As in bash, a subshell resets the traps for signals; `trap ''` stays (B6).
     for (const sig of Object.keys(SIGNALS))
       if (ctx.traps[sig]) delete ctx.traps[sig];
     const c = new Proc(this.interp, run, ctx);
     c.parent = this;
+    c.counted = true;
+    this.interp.sched.live++;
     c.ownJobs = ownJobs;
     c.chain = this.chain + 1;
     c.depth = this.depth;
@@ -652,6 +667,7 @@ export class Proc {
           count: want.count,
           echo: input.echo,
           edit: input.edit,
+          keys: input.keys,
           signal: ac.signal,
         };
         let text: string | null = null;
@@ -840,7 +856,17 @@ export class Proc {
     if (e instanceof AbortLine) return e.code;
     if (e instanceof ReturnSig) return e.code;
     if (e instanceof BreakSig || e instanceof ContinueSig) return 0;
+    if (e instanceof ForkFail) {
+      this.ctx.io.err.write(forkMessage + "\n");
+      return 254;
+    }
     throw e;
+  }
+
+  /** G-SEC-2: `task.segs` keeps the first `LIM.segs` entries of an input. */
+  private pushSeg(seg: string[]): void {
+    const segs = this.run.task.segs;
+    if (segs.length < LIM.segs) segs.push(seg);
   }
 
   note(text: string, dim: boolean): void {
@@ -938,10 +964,14 @@ export class Proc {
           out: this.ctx.io.out,
           err: this.ctx.io.err,
         };
-        const child = this.spawn(c, this.run, true);
         try {
+          const child = this.spawn(c, this.run, true);
           await this.within(child, () => child.runList(p.script.items));
         } catch (e) {
+          if (e instanceof ForkFail) {
+            this.ctx.io.err.write(forkMessage + "\n");
+            continue;
+          }
           if (!(
             e instanceof ExitSig ||
             e instanceof ReturnSig ||
@@ -1008,6 +1038,10 @@ export class Proc {
       } else if (e instanceof SignalStop && this.ctx.traps[e.sig]) {
         // A child ended by the signal, and this process has a trap for it.
         code = e.code;
+      } else if (e instanceof ForkFail) {
+        // G-SEC-1: the command does not start; the input goes on.
+        ctx.io.err.write(forkMessage + "\n");
+        code = 254;
       } else throw e;
     }
     this.ctx.lastCode = code;
@@ -1234,7 +1268,10 @@ export class Proc {
           stage.io.in = new Input("", false, pipeFeed(pipes[i - 1], child));
         children.push(child);
       } catch (e) {
-        for (const c of children) this.run.procs.delete(c);
+        for (const c of children) {
+          this.run.procs.delete(c);
+          c.ended = true;
+        }
         throw e;
       }
     }
@@ -1703,7 +1740,7 @@ export class Proc {
       }
     }
     ctx.lastArg = argv[argv.length - 1];
-    if (code === 0) this.run.task.segs.push(argv);
+    if (code === 0) this.pushSeg(argv);
     await this.afterCommand(code);
     return code;
   }
@@ -1750,7 +1787,7 @@ export class Proc {
         code = 1;
       }
     }
-    if (code === 0 && seg.length) this.run.task.segs.push(seg);
+    if (code === 0 && seg.length) this.pushSeg(seg);
     await this.afterCommand(code);
     return code;
   }
@@ -2024,7 +2061,14 @@ export class Proc {
     const trap = c.traps.EXIT;
     if (!trap) return code;
     delete c.traps.EXIT;
-    const child = this.spawn(c);
+    let child: Proc;
+    try {
+      child = this.spawn(c);
+    } catch (e) {
+      if (!(e instanceof ForkFail)) throw e;
+      this.ctx.io.err.write(forkMessage + "\n");
+      return code;
+    }
     c.lastCode = code;
     const r = parse(trap);
     if (r.status === "ok") {

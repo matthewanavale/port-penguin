@@ -332,3 +332,39 @@ describe("B18: field widths and JavaScript errors", () => {
     expect(r.text).not.toMatch(/nesting too deep/);
   });
 });
+
+describe("G-SEC-2: task.segs has a cap", () => {
+  it("keeps the first 10000 entries of an input that loops until Ctrl-C", async () => {
+    let task: { segs: string[][] } | undefined;
+    const orig = Proc.prototype.runLine;
+    vi.spyOn(Proc.prototype, "runLine").mockImplementation(function (
+      this: Proc,
+      text: string,
+    ) {
+      task = this.run.task;
+      return orig.call(this, text);
+    });
+    const r = await runUntilCtrlC("while true; do :; done", 300);
+    expect(r.code).toBe(130);
+    expect(task?.segs.length).toBe(10_000);
+  });
+});
+
+describe("G-SEC-1: ~/.bashrc with a fork bomb", () => {
+  it("reaches the cap, keeps the game usable, and keeps the marker so the next start skips .bashrc", async () => {
+    await sh.run("printf '%s\n' 'f(){ f|f& };f' > ~/.bashrc");
+    const saved = sh.store.get(SAVE_KEY) as string;
+    const again = await openShell({ saved });
+    expect(again.startText).not.toContain("failed");
+    expect((await again.run("echo ok")).out).toBe("ok\n");
+    // The jobs run on: the marker stays set.
+    expect(again.store.get(RC_KEY)).toBe("1");
+    const next = await openShell({
+      saved: again.store.get(SAVE_KEY) as string,
+      keys: { [RC_KEY]: "1" },
+    });
+    expect(next.startText).toContain("the last start did not finish");
+    expect((await next.run("echo ok2")).out).toBe("ok2\n");
+    await again.run("pkill -9 bash");
+  });
+});

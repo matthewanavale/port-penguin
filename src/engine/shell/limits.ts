@@ -14,6 +14,12 @@ export const LIM = {
   brace: 100_000,
   depth: 1000,
   scripts: 64,
+  /** G-SEC-1: live processes per page, as `ulimit -u`. */
+  procs: 1000,
+  /** G-SEC-1: done jobs a table keeps when it prints no notices. */
+  doneJobs: 100,
+  /** G-SEC-2: entries of `task.segs` per input. */
+  segs: 10_000,
   parse: 500,
   storage: 5 * 1024 * 1024,
 };
@@ -39,6 +45,15 @@ export class NestStop extends Error {
     this.code = code;
   }
 }
+
+/** G-SEC-1: a new process would pass the cap; the command that needs it does not start. */
+export class ForkFail extends Error {
+  constructor() {
+    super("fork: Resource temporarily unavailable");
+  }
+}
+
+export const forkMessage = "bash: fork: Resource temporarily unavailable";
 
 export const nestMessage = (name: string, limit: number): string =>
   `port-penguin: ${name}: nesting too deep (${limit})`;
