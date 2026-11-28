@@ -775,10 +775,12 @@ class P {
   unit(): Node[] {
     const out: Node[] = [];
     for (;;) {
+      const from = this.peek().pos;
       const node = this.andOr();
       const t = this.peek();
       if (this.isOp(t, "&")) {
         node.bg = true;
+        node.text = this.src.slice(from, t.pos).trim();
         this.next();
         out.push(node);
         const n = this.peek();
@@ -809,10 +811,12 @@ class P {
       const t = this.peek();
       if (t.t === "eof") throw new Incomplete("eof", this.pos);
       if (isEnd(t)) break;
+      const from = t.pos;
       const node = this.andOr();
       const n = this.peek();
       if (this.isOp(n, "&")) {
         node.bg = true;
+        node.text = this.src.slice(from, n.pos).trim();
         this.next();
       } else if (this.isOp(n, ";") || this.isNewline(n)) this.next();
       else if (!isEnd(n)) {
@@ -848,7 +852,15 @@ class P {
     return { type: "andor", line: first.line, first, rest };
   }
 
+  /** One pipeline (or one command): its node keeps its source text for a stopped job (B9). */
   pipeline(): Node {
+    const from = this.peek().pos;
+    const node = this.pipelineNode();
+    node.text ??= this.src.slice(from, this.peek().pos).trim();
+    return node;
+  }
+
+  private pipelineNode(): Node {
     let negate = false;
     const line = this.lineAt(this.peek().pos);
     while (this.isWord(this.peek(), "!")) {
@@ -940,6 +952,7 @@ class P {
         this.leave();
         node = { type: w, line, cond, body };
       } else if (w === "for") node = this.forLoop(line);
+      else if (w === "select") node = this.forLoop(line, true);
       else if (w === "case") node = this.caseCmd(line);
       else if (w === "{") {
         this.next();
@@ -1004,12 +1017,12 @@ class P {
     return { type: "arith", line, expr };
   }
 
-  forLoop(line: number): Node {
+  forLoop(line: number, select = false): Node {
     this.next();
     this.enter();
     const t = this.peek();
     if (t.t === "eof") throw new Incomplete("eof", this.pos);
-    if (this.isOp(t, "(") && this.src[t.pos + 1] === "(") {
+    if (!select && this.isOp(t, "(") && this.src[t.pos + 1] === "(") {
       const s = this.src;
       let depth = 0;
       let end = -1;
@@ -1084,7 +1097,9 @@ class P {
     const body = this.body((x) => this.isWord(x, "done"));
     this.expectWord("done");
     this.leave();
-    return { type: "for", line, name, words, body };
+    return select
+      ? { type: "for", line, name, words, body, select: true }
+      : { type: "for", line, name, words, body };
   }
 
   skipSeps(): void {

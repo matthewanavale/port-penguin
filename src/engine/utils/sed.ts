@@ -3,7 +3,7 @@
 import { get } from "../paths";
 import { openForWrite, writeText } from "../shell/redirect";
 import type { CmdFn, IO } from "../shell/io";
-import type { Interp } from "../shell/interp";
+import { CallSteps } from "../shell/limits";
 import { errOut, getopt, readOperand, splitLines } from "./text";
 
 class SedError extends Error {}
@@ -484,7 +484,6 @@ function runSed(
   startLine: number,
   io: IO,
   isLastFile: boolean,
-  sh: Interp,
 ): { out: string; exit: number | null; lines: number } {
   const nl = o.zero ? "\0" : "\n";
   const lines =
@@ -496,6 +495,8 @@ function runSed(
   let pos = 0;
   let exit: number | null = null;
   const queued: string[] = [];
+  // B8: the steps of this one call (it cannot yield).
+  const steps = new CallSteps();
   const isLast = () => pos >= lines.length && isLastFile;
   const emit = (s: string, last: boolean) => {
     out += s + (last && noFinalNl ? "" : nl);
@@ -517,7 +518,7 @@ function runSed(
     let deleted = false;
     let quit = false;
     cycle: while (pc < cmds.length) {
-      sh.tick();
+      steps.tick();
       const c = cmds[pc];
       const matches = (a: Addr): boolean =>
         a.k === "n"
@@ -750,7 +751,7 @@ remaining arguments are names of input files; if no input files are
 specified, then the standard input is read.
 `;
 
-const sed: CmdFn = (argv, sh, io) => {
+const sed: CmdFn = async (argv, sh, io) => {
   // -i may carry a suffix glued to it (`-i.bak`), so it is read by hand.
   let inPlace: string | null = null;
   const args: string[] = [argv[0]];
@@ -787,7 +788,7 @@ const sed: CmdFn = (argv, sh, io) => {
     else if (x.name === "z") o.zero = true;
     else if (x.name === "e") scripts.push(x.val ?? "");
     else if (x.name === "f") {
-      const t = readOperand("sed", x.val ?? "", sh, io);
+      const t = await readOperand("sed", x.val ?? "", sh, io);
       if (t === null) return 1;
       scripts.push(t.replace(/\n$/, ""));
     }
@@ -825,7 +826,7 @@ const sed: CmdFn = (argv, sh, io) => {
           code = 2;
           continue;
         }
-        const r = runSed(cmds, n.x, o, 0, io, true, sh);
+        const r = runSed(cmds, n.x, o, 0, io, true);
         if (inPlace) {
           const slash = f.lastIndexOf("/");
           const b = inPlace.includes("*")
@@ -849,7 +850,7 @@ const sed: CmdFn = (argv, sh, io) => {
     const texts: string[] = [];
     for (const f of names) {
       if (f === "-") {
-        texts.push(io.in.readAll());
+        texts.push(await io.in.readAll(sh));
         continue;
       }
       const n = get(sh.abs(f));
@@ -858,7 +859,7 @@ const sed: CmdFn = (argv, sh, io) => {
         code = 4;
         continue;
       }
-      const t = n && n.t === "f" ? readOperand("sed", f, sh, io) : null;
+      const t = n && n.t === "f" ? await readOperand("sed", f, sh, io) : null;
       if (t === null) {
         if (!n) errOut(io, "sed", `can't read ${f}: No such file or directory`);
         code = 2;
@@ -868,7 +869,7 @@ const sed: CmdFn = (argv, sh, io) => {
     }
     if (o.separate) {
       for (let k = 0; k < texts.length; k++) {
-        const r = runSed(cmds, texts[k], o, 0, io, true, sh);
+        const r = runSed(cmds, texts[k], o, 0, io, true);
         io.out.write(r.out);
         if (r.exit !== null) return r.exit;
       }
@@ -879,7 +880,7 @@ const sed: CmdFn = (argv, sh, io) => {
           k < texts.length - 1 && t !== "" && !t.endsWith("\n") ? t + "\n" : t,
         )
         .join("");
-      const r = runSed(cmds, joined, o, 0, io, true, sh);
+      const r = runSed(cmds, joined, o, 0, io, true);
       io.out.write(r.out);
       if (r.exit !== null) return r.exit;
     }

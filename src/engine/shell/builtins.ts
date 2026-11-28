@@ -5,14 +5,26 @@ import { nul } from "../nullmap";
 import { get } from "../paths";
 import { ExpError } from "./expand";
 import type { Context } from "./context";
-import { ExitSig, BreakSig, ContinueSig, ReturnSig, AbortLine } from "./interp";
-import type { Interp } from "./interp";
+import {
+  ExitSig,
+  BreakSig,
+  ContinueSig,
+  ReturnSig,
+  AbortLine,
+  SignalStop,
+} from "./proc";
+import { jobLine } from "./jobs";
+import type { Job, JobState } from "./jobs";
+import { S } from "../state";
+import type { Proc } from "./proc";
+import { getClock } from "../clock";
 import type { CmdFn, IO } from "./io";
-import { LIM, NestStop } from "./limits";
+import { SIGNALS } from "./sched";
+import { LIM, NestStop, checkWidth } from "./limits";
 import { parseFull } from "./parser";
 import { readText } from "./redirect";
 
-type Builtin = (sh: Interp, argv: string[], io: IO) => number;
+type Builtin = (sh: Proc, argv: string[], io: IO) => number | Promise<number>;
 
 export const KEYWORDS = new Set([
   "if",
@@ -188,7 +200,7 @@ function shellQuote(s: string): string {
 }
 
 function numArg(
-  sh: Interp,
+  sh: Proc,
   name: string,
   a: string | undefined,
   bad: { v: boolean },
@@ -205,7 +217,7 @@ function numArg(
 
 /** The text that a printf format makes from its arguments; `used` says how many it took. */
 function formatOnce(
-  sh: Interp,
+  sh: Proc,
   fmt: string,
   args: string[],
   bad: { v: boolean },
@@ -273,6 +285,8 @@ function formatOnce(
     let width = m[2] === "*" ? Number(next() ?? 0) : m[2] ? Number(m[2]) : 0;
     const hasPrec = m[0].includes(".");
     let prec = m[3] === "*" ? Number(next() ?? 0) : m[3] ? Number(m[3]) : 0;
+    checkWidth(Math.abs(width));
+    checkWidth(prec);
     let left = flags.includes("-");
     if (width < 0) {
       left = true;
@@ -436,7 +450,7 @@ const printf: Builtin = (sh, argv, io) => {
 
 /* ---------- test and [ ---------- */
 
-export function unaryTest(sh: Interp, flag: string, a: string): boolean {
+export function unaryTest(sh: Proc, flag: string, a: string): boolean {
   if (flag === "-nt" || flag === "-ot" || flag === "-ef") {
     const [l, r] = a.split("\0");
     const x = get(sh.abs(l));
@@ -492,7 +506,7 @@ export function unaryTest(sh: Interp, flag: string, a: string): boolean {
 }
 
 export function intCompare(
-  sh: Interp,
+  sh: Proc,
   cmp: string,
   l: string,
   r: string,
@@ -537,7 +551,7 @@ const BINARY = new Set([
 
 class TestError extends Error {}
 
-function evalTest(sh: Interp, name: string, args: string[]): boolean {
+function evalTest(sh: Proc, name: string, args: string[]): boolean {
   let p = 0;
   const fail = (m: string): never => {
     sh.fail(`${name}: ${m}`);
@@ -772,7 +786,7 @@ function allNames(ctx: Context): string[] {
 }
 
 function declare(
-  sh: Interp,
+  sh: Proc,
   argv: string[],
   io: IO,
   mode: "declare" | "local" | "export" | "readonly",
@@ -1076,7 +1090,7 @@ for (const n of "checkwinsize cmdhist complete_fullquote extquote force_fignore 
 ))
   SHOPTS[n] = true;
 
-function shoptOn(sh: Interp, n: string): boolean {
+function shoptOn(sh: Proc, n: string): boolean {
   const v = sh.ctx.options[n];
   if (v !== undefined) return v;
   if (n === "expand_aliases") return sh.ctx.interactive;
@@ -1155,7 +1169,7 @@ const shopt: Builtin = (sh, argv, io) => {
 const code255 = (n: number) => ((n % 256) + 256) % 256;
 
 function parseCode(
-  sh: Interp,
+  sh: Proc,
   name: string,
   a: string | undefined,
   dflt: number,
@@ -1174,8 +1188,17 @@ const exit: Builtin = (sh, argv, io) => {
     sh.fail("exit: too many arguments");
     return 1;
   }
-  if (sh.ctx.src.kind === "prompt" && sh.nest === 0 && sh.ctx.interactive)
-    io.err.write("exit\n");
+  const prompt =
+    sh.ctx.src.kind === "prompt" && sh.nest === 0 && sh.ctx.interactive;
+  if (prompt) io.err.write("exit\n");
+  // B9: `exit` with stopped jobs warns once; the next `exit` leaves (the capture:
+  // `exit`, `jobs`, `exit` leaves). A new stop warns again.
+  const table = sh.jobs;
+  if (prompt && table.stopped().length && table.warned < 0) {
+    io.err.write("There are stopped jobs.\n");
+    table.warned = table.inputSeq;
+    return 1;
+  }
   throw new ExitSig(r.code);
 };
 
@@ -1224,7 +1247,7 @@ const shift: Builtin = (sh, argv) => {
   return 0;
 };
 
-const source: Builtin = (sh, argv) => {
+const source: Builtin = async (sh, argv) => {
   const name = argv[0];
   if (argv.length < 2) {
     sh.fail(`${name}: filename argument required`);
@@ -1249,7 +1272,7 @@ const source: Builtin = (sh, argv) => {
   ctx.sourceDepth++;
   let code: number;
   try {
-    code = sh.runSourceText(t.text, ctx.src);
+    code = await sh.runSourceText(t.text, ctx.src);
   } catch (e) {
     if (e instanceof ReturnSig) code = e.code;
     else throw e;
@@ -1264,7 +1287,7 @@ const source: Builtin = (sh, argv) => {
   return code;
 };
 
-const evalCmd: Builtin = (sh, argv) => {
+const evalCmd: Builtin = async (sh, argv) => {
   const text = argv.slice(1).join(" ");
   if (text.trim() === "") return 0;
   if (sh.depth >= LIM.depth) throw new NestStop("eval", LIM.depth);
@@ -1288,29 +1311,66 @@ const evalCmd: Builtin = (sh, argv) => {
   sh.depth++;
   sh.nest++;
   try {
-    return sh.runList(r.ast.items);
+    return await sh.runList(r.ast.items);
   } finally {
     sh.depth--;
     sh.nest--;
   }
 };
 
-const execCmd: Builtin = (sh, argv, io) => {
+const execCmd: Builtin = async (sh, argv, io) => {
   let i = 1;
   while (argv[i] && /^-[cl]$/.test(argv[i])) i++;
   if (argv[i] === "-a") i += 2;
   if (i >= argv.length) return 0;
   const rest = argv.slice(i);
-  const code = sh.runCommand(rest, io, {});
+  const code = await sh.runCommand(rest, io, {});
   throw new ExitSig(code);
 };
 
-/** `bash` and `sh`: run a script file or `-c` text in a context of its own (D13). */
-const bash: Builtin = (sh, argv, io) => {
+/** The long options of `bash` that the simulator accepts and ignores (B14). */
+const BASH_LONG = new Set([
+  "--norc",
+  "--noprofile",
+  "--login",
+  "--posix",
+  "--restricted",
+  "--verbose",
+  "--noediting",
+  "--debugger",
+  "--rcfile",
+]);
+
+/**
+ * B14: true when the whole input is this one bare command: not in a list,
+ * pipeline, function, subshell, or script, and no redirect of stdin.
+ */
+function bareInput(sh: Proc, argv: string[]): boolean {
+  if (!sh.promptLevel() || !sh.ctx.interactive) return false;
+  if (!sh.run.jobControl || sh.run.root !== sh) return false;
+  const r = parseFull(sh.task.line, { extglob: !!sh.ctx.options.extglob });
+  if (r.status !== "ok" || r.ast.items.length !== 1) return false;
+  const n = r.ast.items[0];
+  if (n.type !== "simple" || n.bg || n.assigns.length) return false;
+  const stdin = (op: string, fd: number | undefined): boolean =>
+    fd === 0 || (fd === undefined && /^(<|<<|<<<|<&|<>)$/.test(op));
+  if (n.redirs?.some((d) => stdin(d.op, d.fd))) return false;
+  if (n.words.length !== argv.length) return false;
+  return n.words.every(
+    (w, i) =>
+      w.every((p) => p.k === "lit" || p.k === "sq") &&
+      w.map((p) => (p.k === "lit" || p.k === "sq" ? p.v : "")).join("") ===
+        argv[i],
+  );
+}
+
+/** `bash` and `sh`: run a script file or `-c` text in a context of its own (D13), or start a child shell (B14). */
+const bash: Builtin = async (sh, argv, io) => {
   const name = argv[0];
   const opts: Record<string, boolean> = nul<boolean>();
   let i = 1;
   let cText: string | null = null;
+  let norc = false;
   for (; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--") {
@@ -1320,6 +1380,11 @@ const bash: Builtin = (sh, argv, io) => {
     if (a === "--version") {
       out(io, "GNU bash, version 5.2.21(1)-release (x86_64-pc-linux-gnu)\n");
       return 0;
+    }
+    if (BASH_LONG.has(a)) {
+      if (a === "--norc") norc = true;
+      if (a === "--rcfile") i++;
+      continue;
     }
     if (!/^[-+][a-zA-Z]+$/.test(a)) break;
     const val = a[0] === "-";
@@ -1339,7 +1404,8 @@ const bash: Builtin = (sh, argv, io) => {
   };
   if (cText !== null) {
     if (argv[i] === undefined) {
-      sh.err.write(`${name}: -c: option requires an argument\n`);
+      sh.err.write(`${name}: -c: option requires an argument
+`);
       return 2;
     }
     const text = argv[i++];
@@ -1347,18 +1413,28 @@ const bash: Builtin = (sh, argv, io) => {
     c.src = { kind: "c" };
     c.arg0 = argv[i] ?? name;
     c.params = argv.slice(i + 1);
-    return sh.runInChild(c, text, name);
+    return await sh.runInChild(c, text, name);
   }
   if (i >= argv.length) {
-    if (sh.ctx.src.kind !== "prompt") {
-      // From a script, bash reads its script from the input: here it is empty.
+    // A pipe or a file is the input: bash reads it as a script (the 2a case
+    // `script-bash-file`: Ubuntu gives the script a pipe).
+    if (!io.in.tty) {
       const c = mk();
       c.src = { kind: "c" };
       c.arg0 = name;
-      return sh.runInChild(c, io.in.readAll(), name);
+      return await sh.runInChild(c, await io.in.readAll(sh), name);
+    }
+    // The terminal is the input (B14): a child prompt shell, but only for a whole
+    // input typed at the prompt. In a script or `-c` text the terminal is not read
+    // as a script (E8): the message below, status 1.
+    if (sh.ctx.src.kind === "prompt" && bareInput(sh, argv)) {
+      if (sh.interp.shellDepth >= LIM.scripts)
+        throw new NestStop(name, LIM.scripts);
+      sh.run.shellReq = { norc, opts };
+      return 0;
     }
     sh.err.write(
-      "bash: this sandbox can’t open a nested shell. Try: bash script.sh\n",
+      "port-penguin: an interactive bash runs only as a whole command; type bash on its own line\n",
     );
     return 1;
   }
@@ -1366,7 +1442,8 @@ const bash: Builtin = (sh, argv, io) => {
   const abs = sh.abs(path);
   const t = readText(abs);
   if ("err" in t) {
-    sh.err.write(`${name}: ${path}: ${t.err}\n`);
+    sh.err.write(`${name}: ${path}: ${t.err}
+`);
     return t.err === "Permission denied"
       ? 126
       : t.err === "Is a directory"
@@ -1377,19 +1454,23 @@ const bash: Builtin = (sh, argv, io) => {
   c.arg0 = path;
   c.params = argv.slice(i);
   c.src = { kind: "file", path };
-  return sh.runInChild(c, t.text, path);
+  return await sh.runInChild(c, t.text, path);
 };
 
 /* ---------- read ---------- */
 
-const read: Builtin = (sh, argv, io) => {
+const read: Builtin = async (sh, argv, io) => {
   const ctx = sh.ctx;
   let raw = false;
   let arr: string | null = null;
   let delim = "\n";
   let nchars = -1;
+  let exact = false;
   let prompt = "";
   let fd = 0;
+  let silent = false;
+  let edit = false;
+  let timeout: number | null = null;
   let i = 1;
   for (; i < argv.length; i++) {
     const a = argv[i];
@@ -1406,14 +1487,23 @@ const read: Builtin = (sh, argv, io) => {
         return rest !== "" ? rest : (argv[++i] ?? "");
       };
       if (ch === "r") raw = true;
-      else if (ch === "s") continue;
+      else if (ch === "s") silent = true;
+      else if (ch === "e") edit = true;
       else if (ch === "a") arr = arg();
       else if (ch === "d") delim = arg()[0] ?? "\0";
-      else if (ch === "n" || ch === "N") nchars = Number(arg());
-      else if (ch === "p") prompt = arg();
+      else if (ch === "n" || ch === "N") {
+        nchars = Number(arg());
+        exact = ch === "N";
+      } else if (ch === "p") prompt = arg();
       else if (ch === "u") fd = Number(arg());
-      else if (ch === "t") arg();
-      else {
+      else if (ch === "t") {
+        const v = arg();
+        if (!/^\d+(\.\d*)?$|^\.\d+$/.test(v)) {
+          sh.fail(`read: ${v}: invalid timeout specification`);
+          return 1;
+        }
+        timeout = Number(v);
+      } else {
         sh.fail(`read: -${ch}: invalid option`);
         io.err.write(
           "read: usage: read [-ers] [-a array] [-d delim] [-i text] [-n nchars] [-N nchars] [-p prompt] [-t timeout] [-u fd] [name ...]\n",
@@ -1434,48 +1524,90 @@ const read: Builtin = (sh, argv, io) => {
     sh.fail(`read: ${fd}: invalid file descriptor: Bad file descriptor`);
     return 1;
   }
+  const tty = src.tty;
+  // B16: the hint comes before the prompt text, so the prompt stays by the cursor.
+  if (tty) src.announce(sh);
   if (prompt && io.in.tty) io.err.write(prompt);
+  // B4: `-s` turns the echo off, `-e` uses the line editor, `-t` ends the wait.
+  const saved = {
+    echo: src.echo,
+    edit: src.edit,
+    signal: src.signal,
+    keys: src.keys,
+  };
+  let timer: number | null = null;
+  const ac = new AbortController();
+  if (tty && silent) src.echo = false;
+  if (tty && edit) src.edit = true;
+  if (tty && nchars >= 0) src.keys = nchars;
+  if (timeout !== null && timeout > 0) {
+    src.signal = ac.signal;
+    timer = getClock().setTimer(timeout * 1000, () => ac.abort());
+  }
   // Read the text.
   let line = "";
   let eof = false;
   let gotAny = false;
-  if (nchars >= 0) {
-    const s = src.readChars(nchars);
-    if (s === null) eof = true;
-    else {
-      line = s;
-      gotAny = true;
-      eof = s.length < nchars;
-    }
-  } else {
-    for (;;) {
-      if (delim === "\n") {
-        const l = src.readLine();
-        if (l === null) {
+  try {
+    if (nchars >= 0 && tty && !exact) {
+      // Character mode, one key at a time; Enter ends it (`-n`).
+      while (line.length < nchars) {
+        const ch = await src.readChunk(1, sh);
+        if (ch === null) {
           eof = true;
           break;
         }
         gotAny = true;
-        let t = l.line;
-        if (!raw && t.endsWith("\\") && l.nl) {
-          line += t.slice(0, -1);
-          continue;
+        if (ch === "\n") break;
+        line += ch;
+      }
+    } else if (nchars >= 0) {
+      const s = await src.readChunk(nchars, sh);
+      if (s === null) eof = true;
+      else {
+        line = s;
+        gotAny = true;
+        eof = s.length < nchars;
+      }
+    } else {
+      for (;;) {
+        if (delim === "\n") {
+          const l = await src.readLine(sh);
+          if (l === null) {
+            eof = true;
+            break;
+          }
+          gotAny = true;
+          let t = l.line;
+          if (!raw && t.endsWith("\\") && l.nl) {
+            line += t.slice(0, -1);
+            continue;
+          }
+          if (!raw && t.endsWith("\\") && !l.nl) t = t.slice(0, -1);
+          line += t;
+          if (!l.nl) eof = true;
+          break;
         }
-        if (!raw && t.endsWith("\\") && !l.nl) t = t.slice(0, -1);
-        line += t;
-        if (!l.nl) eof = true;
-        break;
+        const ch = await src.readChunk(1, sh);
+        if (ch === null) {
+          eof = true;
+          break;
+        }
+        gotAny = true;
+        if (ch === delim) break;
+        line += ch;
       }
-      const ch = src.readChars(1);
-      if (ch === null) {
-        eof = true;
-        break;
-      }
-      gotAny = true;
-      if (ch === delim) break;
-      line += ch;
     }
+  } finally {
+    src.echo = saved.echo;
+    src.edit = saved.edit;
+    src.signal = saved.signal;
+    src.keys = saved.keys;
+    if (timer !== null) getClock().clearTimer(timer);
   }
+  // `-t`: the time ran out (bash gives a status above 128); a signal with a trap ends the read too.
+  if (ac.signal.aborted) return 142;
+  if (sh.signals.length) return 128 + (SIGNALS[sh.signals[0]] ?? 0);
   // Remove backslashes unless -r.
   const unesc = (s: string) => (raw ? s : s.replace(/\\(.)/g, "$1"));
   const ifs = ctx.ifs();
@@ -1540,14 +1672,14 @@ const read: Builtin = (sh, argv, io) => {
   return eof || !gotAny ? 1 : 0;
 };
 
-const mapfile: Builtin = (sh, argv, io) => {
+const mapfile: Builtin = async (sh, argv, io) => {
   let strip = false;
   let name = "MAPFILE";
   for (const a of argv.slice(1)) {
     if (a === "-t") strip = true;
     else if (!a.startsWith("-")) name = a;
   }
-  const text = io.in.readAll();
+  const text = await io.in.readAll(sh);
   const lines = text === "" ? [] : text.split(/(?<=\n)/);
   const items = lines.map((l) => ({ value: strip ? l.replace(/\n$/, "") : l }));
   sh.ctx.setArray(name, items, "array", false);
@@ -1556,13 +1688,13 @@ const mapfile: Builtin = (sh, argv, io) => {
 
 /* ---------- type, command, alias ---------- */
 
-function funcText(sh: Interp, name: string): string {
+function funcText(sh: Proc, name: string): string {
   const src = sh.functionSource(name) ?? "";
   return `${name} is a function\n${src.endsWith("\n") ? src : src + "\n"}`;
 }
 
 function describe(
-  sh: Interp,
+  sh: Proc,
   name: string,
   io: IO,
   mode: "type" | "t" | "p" | "V",
@@ -1597,7 +1729,7 @@ const typeCmd: Builtin = (sh, argv, io) => {
   return code;
 };
 
-const command: Builtin = (sh, argv, io) => {
+const command: Builtin = async (sh, argv, io) => {
   let i = 1;
   let v = false;
   let V = false;
@@ -1625,12 +1757,12 @@ const command: Builtin = (sh, argv, io) => {
     }
     return code;
   }
-  return sh.runCommand(rest, io, { noFunc: true });
+  return await sh.runCommand(rest, io, { noFunc: true });
 };
 
-const builtinCmd: Builtin = (sh, argv, io) => {
+const builtinCmd: Builtin = async (sh, argv, io) => {
   if (argv.length < 2) return 0;
-  return sh.runCommand(argv.slice(1), io, { builtinOnly: true });
+  return await sh.runCommand(argv.slice(1), io, { builtinOnly: true });
 };
 
 const aliasCmd: Builtin = (sh, argv, io) => {
@@ -1681,6 +1813,8 @@ const trap: Builtin = (sh, argv, io) => {
     "TERM",
     "HUP",
     "QUIT",
+    "TSTP",
+    "CONT",
     "USR1",
     "USR2",
   ];
@@ -1826,6 +1960,430 @@ const history: Builtin = (sh, argv, io) => {
   return 0;
 };
 
+/* ---------- job control (B9, B10) ---------- */
+
+/** Finds the jobs a builtin names: all of them when there is no spec; null after an error. */
+function jobsFor(
+  sh: Proc,
+  name: string,
+  specs: string[],
+  dflt: "current" | "all",
+): Job[] | null {
+  const table = sh.jobs;
+  if (!specs.length) {
+    if (dflt === "all") return [...table.jobs].sort((a, b) => a.n - b.n);
+    const j = table.find("%");
+    if (typeof j === "string") {
+      sh.fail(`${name}: ${j}`);
+      return null;
+    }
+    return [j];
+  }
+  const found: Job[] = [];
+  let bad = false;
+  for (const s of specs) {
+    const j = table.find(s);
+    if (typeof j === "string") {
+      sh.fail(`${name}: ${j}`);
+      bad = true;
+    } else found.push(j);
+  }
+  return bad && !found.length ? null : found;
+}
+
+const jobsCmd: Builtin = (sh, argv, io) => {
+  const table = sh.jobs;
+  let long = false;
+  let pids = false;
+  let only: JobState | null = null;
+  let i = 1;
+  for (; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--") {
+      i++;
+      break;
+    }
+    if (!/^-[a-z]+$/.test(a)) break;
+    for (const ch of a.slice(1)) {
+      if (ch === "l") long = true;
+      else if (ch === "p") pids = true;
+      else if (ch === "r") only = "running";
+      else if (ch === "s") only = "stopped";
+      else if (ch === "n") continue;
+      else {
+        sh.fail(`jobs: -${ch}: invalid option`);
+        io.err.write(
+          "jobs: usage: jobs [-lnprs] [jobspec ...] or jobs -x command [args]\n",
+        );
+        return 2;
+      }
+    }
+  }
+  const list = jobsFor(sh, "jobs", argv.slice(i), "all");
+  if (list === null) return 1;
+  for (const j of list) {
+    if (only && j.state !== only) continue;
+    if (pids) out(io, `${j.pid}\n`);
+    else out(io, jobLine(j, table.mark(j), { pid: long }) + "\n");
+    j.dirty = false;
+  }
+  table.jobs = table.jobs.filter((j) => j.state !== "done");
+  return 0;
+};
+
+/** Brings `job` to the foreground and waits for it (`fg`). */
+async function foreground(sh: Proc, job: Job, io: IO): Promise<number> {
+  const table = sh.jobs;
+  out(io, job.cmd + "\n");
+  job.dirty = false;
+  job.fg = true;
+  const jrun = job.run;
+  if (jrun) jrun.mirror = sh.run;
+  sh.run.fgJob = job;
+  table.touch(job);
+  job.cont();
+  sh.kids++;
+  try {
+    while (job.state === "running") {
+      const sig = await sh.interruptible((wake) => {
+        const off = job.onChange(wake);
+        return () => void off();
+      });
+      if (sig !== null) await sh.dispatchSignals();
+    }
+  } finally {
+    sh.kids--;
+    job.fg = false;
+    sh.run.fgJob = null;
+    if (jrun) jrun.mirror = null;
+  }
+  if (job.state === "stopped") return 148;
+  table.jobs = table.jobs.filter((j) => j !== job);
+  job.dirty = false;
+  if (job.sig === "INT") throw new SignalStop("INT");
+  if (job.sig && job.sig !== "PIPE") io.err.write(job.stateText() + "\n");
+  return job.status;
+}
+
+const fgCmd: Builtin = async (sh, argv, io) => {
+  const list = jobsFor(sh, "fg", argv.slice(1, 2), "current");
+  if (list === null) return 1;
+  return await foreground(sh, list[0], io);
+};
+
+const bgCmd: Builtin = (sh, argv, io) => {
+  const table = sh.jobs;
+  const list = jobsFor(sh, "bg", argv.slice(1), "current");
+  if (list === null) return 1;
+  let code = 0;
+  for (const j of list) {
+    if (j.state === "running") {
+      sh.fail(`bg: job ${j.n} already in background`);
+      continue;
+    }
+    if (j.state === "done") {
+      sh.fail("bg: job has terminated");
+      code = 1;
+      continue;
+    }
+    table.touch(j);
+    j.dirty = false;
+    j.cont();
+    out(io, `[${j.n}]${table.mark(j)} ${j.cmd} &\n`);
+  }
+  return code;
+};
+
+const waitCmd: Builtin = async (sh, argv, io) => {
+  const table = sh.jobs;
+  let next = false;
+  const ids: string[] = [];
+  for (const a of argv.slice(1)) {
+    if (a === "-n") next = true;
+    else if (/^-[fp]+$/.test(a) || a === "--") continue;
+    else ids.push(a);
+  }
+  let targets: Job[] = [];
+  let code = 0;
+  if (ids.length) {
+    for (const id of ids) {
+      if (id.startsWith("%")) {
+        const j = table.find(id);
+        if (typeof j === "string") {
+          sh.fail(`wait: ${j}`);
+          code = 127;
+        } else targets.push(j);
+        continue;
+      }
+      const pid = /^[0-9]+$/.test(id) ? Number(id) : NaN;
+      const j = Number.isNaN(pid)
+        ? null
+        : (table.byPid(pid) ??
+          table.jobs.find((x) => x.state === "done" && x.pid === pid) ??
+          null);
+      if (!j) {
+        sh.fail(
+          Number.isNaN(pid)
+            ? `wait: \`${id}': not a pid or valid job spec`
+            : `wait: pid ${id} is not a child of this shell`,
+        );
+        code = Number.isNaN(pid) ? 1 : 127;
+      } else targets.push(j);
+    }
+    if (!targets.length) return code;
+  } else targets = table.jobs.filter((j) => j.state !== "done");
+  const reap = (j: Job) => {
+    // The capture: `wait` prints the state line of a job that ended while it waited.
+    if (j.dirty && j.notify) io.err.write(jobLine(j, table.mark(j)) + "\n");
+    j.dirty = false;
+    table.jobs = table.jobs.filter((x) => x !== j);
+  };
+  const running = (): Job[] => targets.filter((j) => j.state === "running");
+  const waitChange = async (): Promise<void> => {
+    const sig = await sh.interruptible((wake) => {
+      const offs = running().map((j) => j.onChange(wake));
+      return () => offs.forEach((f) => void f());
+    });
+    if (sig !== null) await sh.dispatchSignals();
+  };
+  if (next) {
+    if (!targets.length) return 127;
+    for (;;) {
+      const done = targets.find((j) => j.state === "done");
+      if (done) {
+        reap(done);
+        return done.status;
+      }
+      if (!running().length) return 127;
+      await waitChange();
+    }
+  }
+  while (running().length) await waitChange();
+  if (ids.length) {
+    const last = targets[targets.length - 1];
+    code = last.state === "done" ? last.status : 0;
+  } else code = 0;
+  for (const j of targets) if (j.state === "done") reap(j);
+  return code;
+};
+
+const disownCmd: Builtin = (sh, argv) => {
+  const table = sh.jobs;
+  let all = false;
+  let runningOnly = false;
+  const specs: string[] = [];
+  for (const a of argv.slice(1)) {
+    if (/^-[arh]+$/.test(a)) {
+      if (a.includes("a")) all = true;
+      if (a.includes("r")) runningOnly = true;
+    } else specs.push(a);
+  }
+  const list =
+    all || (runningOnly && !specs.length)
+      ? [...table.jobs]
+      : jobsFor(sh, "disown", specs, "current");
+  if (list === null) return 1;
+  for (const j of list) {
+    if (runningOnly && j.state !== "running") continue;
+    table.jobs = table.jobs.filter((x) => x !== j);
+    if (j.state !== "done") table.away.push(j);
+    j.disowned = true;
+    j.dirty = false;
+  }
+  return 0;
+};
+
+/** The signal for a name or a number (INT, SIGINT, 2). Gives null when it is none. */
+export function signalName(spec: string): string | null {
+  const s = spec.replace(/^SIG/i, "").toUpperCase();
+  if (/^[0-9]+$/.test(s)) {
+    const n = Number(s);
+    if (n === 0) return "0";
+    for (const [k, v] of Object.entries(SIGNALS)) if (v === n) return k;
+    return null;
+  }
+  return Object.hasOwn(SIGNALS, s) ? s : null;
+}
+
+/** Sends `sig` to a job: STOP and CONT change its state; the rest go to its processes (B9). */
+export function signalJob(sh: Proc, job: Job, sig: string, only?: Proc): void {
+  const table = job.table ?? sh.jobs;
+  if (!only && (sig === "STOP" || sig === "TSTP")) {
+    if (job.state === "running") {
+      job.stop();
+      job.dirty = true;
+      table.touch(job);
+    }
+    return;
+  }
+  if (!only && sig === "CONT") {
+    job.cont();
+    return;
+  }
+  for (const p of only ? [only] : job.live()) sh.interp.sched.deliver(p, sig);
+}
+
+/** The names of `kill -l` in bash 5.2 on Linux x86-64, by number (32 and 33 have none). */
+const KILL_NAMES: Record<number, string> = {
+  1: "SIGHUP",
+  2: "SIGINT",
+  3: "SIGQUIT",
+  4: "SIGILL",
+  5: "SIGTRAP",
+  6: "SIGABRT",
+  7: "SIGBUS",
+  8: "SIGFPE",
+  9: "SIGKILL",
+  10: "SIGUSR1",
+  11: "SIGSEGV",
+  12: "SIGUSR2",
+  13: "SIGPIPE",
+  14: "SIGALRM",
+  15: "SIGTERM",
+  16: "SIGSTKFLT",
+  17: "SIGCHLD",
+  18: "SIGCONT",
+  19: "SIGSTOP",
+  20: "SIGTSTP",
+  21: "SIGTTIN",
+  22: "SIGTTOU",
+  23: "SIGURG",
+  24: "SIGXCPU",
+  25: "SIGXFSZ",
+  26: "SIGVTALRM",
+  27: "SIGPROF",
+  28: "SIGWINCH",
+  29: "SIGIO",
+  30: "SIGPWR",
+  31: "SIGSYS",
+};
+
+/** `kill -l` with no argument: five entries a row, each followed by a tab (the last one of a row by a newline). */
+function killList(): string {
+  const names: [number, string][] = Object.entries(KILL_NAMES).map(
+    ([n, name]) => [Number(n), name],
+  );
+  for (let n = 34; n <= 64; n++)
+    names.push([
+      n,
+      n === 34
+        ? "SIGRTMIN"
+        : n < 50
+          ? `SIGRTMIN+${n - 34}`
+          : n === 64
+            ? "SIGRTMAX"
+            : `SIGRTMAX-${64 - n}`,
+    ]);
+  let r = "";
+  names.forEach(([n, name], i) => {
+    r += `${String(n).padStart(2)}) ${name}${(i + 1) % 5 === 0 ? "\n" : "\t"}`;
+  });
+  return r.endsWith("\n") ? r : r + "\n";
+}
+
+const KILL_USAGE =
+  "kill: usage: kill [-s sigspec | -n signum | -sigspec] pid | jobspec ... or kill -l [sigspec]";
+
+const killCmd: Builtin = (sh, argv, io) => {
+  const args = argv.slice(1);
+  let sig = "TERM";
+  const targets: string[] = [];
+  let list = false;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--") {
+      targets.push(...args.slice(i + 1));
+      break;
+    }
+    if (a === "-l" || a === "-L") list = true;
+    else if (a === "-s" || a === "-n") {
+      const v = args[++i];
+      if (v === undefined) {
+        sh.fail(`kill: ${a}: option requires an argument`);
+        io.err.write(KILL_USAGE + "\n");
+        return 2;
+      }
+      const name = signalName(v);
+      if (!name) {
+        sh.fail(`kill: ${v}: invalid signal specification`);
+        return 1;
+      }
+      sig = name;
+    } else if (/^-[A-Za-z0-9]+$/.test(a) && !targets.length) {
+      const name = signalName(a.slice(1));
+      if (!name) {
+        sh.fail(`kill: ${a.slice(1)}: invalid signal specification`);
+        return 1;
+      }
+      sig = name;
+    } else targets.push(a);
+  }
+  if (list) {
+    if (targets.length) {
+      let code = 0;
+      for (const t of targets) {
+        const n = /^[0-9]+$/.test(t) ? Number(t) : NaN;
+        const name = signalName(
+          Number.isNaN(n) ? t : String(n > 128 ? n - 128 : n),
+        );
+        if (name && name !== "0")
+          out(io, Number.isNaN(n) ? `${SIGNALS[name]}\n` : `${name}\n`);
+        else {
+          sh.fail(`kill: ${t}: invalid signal specification`);
+          code = 1;
+        }
+      }
+      return code;
+    }
+    out(io, killList());
+    return 0;
+  }
+  if (!targets.length) {
+    // The run-1 message stays for a plain `kill`.
+    io.err.write("kill: usage: kill [-9] PID\n");
+    return 1;
+  }
+  const table = sh.jobs;
+  const plain: string[] = [];
+  let code = 0;
+  for (const t of targets) {
+    if (t.startsWith("%")) {
+      const j = table.find(t);
+      if (typeof j === "string" || j.state === "done") {
+        sh.fail(`kill: ${typeof j === "string" ? j : `${t}: no such job`}`);
+        code = 1;
+        continue;
+      }
+      signalJob(sh, j, sig);
+      continue;
+    }
+    const pid = Number(t);
+    const job = /^[0-9]+$/.test(t) ? sh.interp.byPid(pid) : null;
+    if (job) {
+      const p = job.live().find((x) => x.pid === pid);
+      signalJob(sh, job, sig, p === job.procs[0] ? undefined : p);
+      continue;
+    }
+    const p = S.procs.find((x) => x.pid === pid);
+    if (!p) {
+      plain.push(`kill: (${t}) - No such process`);
+      continue;
+    }
+    if (p.user !== "cadet") {
+      plain.push(`kill: (${t}) - Operation not permitted`);
+      continue;
+    }
+    if (p.stubborn && sig !== "KILL") continue;
+    S.procs = S.procs.filter((x) => x !== p);
+  }
+  // The run-1 lines are plain text, as before.
+  if (plain.length) {
+    io.err.write(plain.join("\n") + "\n");
+    code = 1;
+  }
+  return code;
+};
+
 const HELP: Record<string, string> = {
   cd: "cd: cd [-L|[-P [-e]] [-@]] [dir]\n    Change the shell working directory.\n    \n    Change the current directory to DIR.  The default DIR is the value of the\n    HOME shell variable.\n",
   pwd: "pwd: pwd [-LP]\n    Print the name of the current working directory.\n",
@@ -1841,6 +2399,13 @@ const HELP: Record<string, string> = {
   test: "test: test [expr]\n    Evaluate conditional expression.\n",
   true: "true: true\n    Return a successful result.\n",
   false: "false: false\n    Return an unsuccessful result.\n",
+  jobs: "jobs: jobs [-lnprs] [jobspec ...]\n    Display status of jobs.\n    \n    Lists the active jobs.  -l adds process IDs, -p lists only process IDs,\n    -r lists only running jobs, -s lists only stopped jobs.\n",
+  fg: "fg: fg [job_spec]\n    Move job to the foreground.\n    \n    Place the job identified by JOB_SPEC in the foreground, making it the\n    current job.  If JOB_SPEC is not present, the shell's notion of the\n    current job is used.\n",
+  bg: "bg: bg [job_spec ...]\n    Move jobs to the background.\n    \n    Place the jobs identified by each JOB_SPEC in the background, as if they\n    had been started with `&'.  If JOB_SPEC is not present, the shell's notion\n    of the current job is used.\n",
+  wait: "wait: wait [-fn] [-p var] [id ...]\n    Wait for job completion and return exit status.\n    \n    Waits for each process identified by an ID, which may be a process ID or a\n    job specification, and reports its termination status.  If ID is not\n    given, waits for all currently active child processes.  With -n, waits\n    for the next job to end.\n",
+  disown:
+    "disown: disown [-h] [-ar] [jobspec ... | pid ...]\n    Remove jobs from current shell.\n    \n    Removes each JOBSPEC argument from the table of active jobs.  Without\n    any JOBSPECs, the shell uses its notion of the current job.\n",
+  kill: "kill: kill [-s sigspec | -n signum | -sigspec] pid | jobspec ... or kill -l [sigspec]\n    Send a signal to a job.\n    \n    Send the processes identified by PID or JOBSPEC the signal named by\n    SIGSPEC or SIGNUM.  If neither SIGSPEC nor SIGNUM is present, then\n    SIGTERM is assumed.\n    \n    Options:\n      -s sig    SIG is a signal name\n      -n sig    SIG is a signal number\n      -l        list the signal names\n",
 };
 
 const help: Builtin = (sh, argv, io) => {
@@ -1902,6 +2467,12 @@ export const BUILTINS: Record<string, Builtin> = {
   exec: execCmd,
   exit,
   logout: exit,
+  jobs: jobsCmd,
+  fg: fgCmd,
+  bg: bgCmd,
+  wait: waitCmd,
+  disown: disownCmd,
+  kill: killCmd,
   return: returnCmd,
   break: breakCmd("break"),
   continue: breakCmd("continue"),

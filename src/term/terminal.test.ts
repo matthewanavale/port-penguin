@@ -11,12 +11,17 @@
 //   createTerminal(opts) -> GameTerminal
 //   bindExtraKeys(bar, terminal)
 //   START_ERROR, FONT_WAIT_MS
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createEngine } from "../engine/index";
+import { createEngine, SAVE_KEY } from "../engine/index";
+import { makeFakeClock, START_MS } from "../test/determinism";
 import type { Engine } from "../engine/index";
+import type { GameTerminal } from "./terminal";
 import {
   appendTyped,
   bindExtraKeys,
+  bindStartKeys,
   createTerminal,
   cursorRow,
   drawInput,
@@ -47,8 +52,14 @@ const fake = vi.hoisted(() => {
       this.dataHandler = cb;
       return { dispose() {} };
     }
-    write(s: string) {
+    /** Set by a test: xterm is slow, and the completion callbacks wait. */
+    holdWrites = false;
+    pending: (() => void)[] = [];
+    write(s: string, cb?: () => void) {
       this.written += s;
+      if (!cb) return;
+      if (this.holdWrites) this.pending.push(cb);
+      else cb();
     }
     attachCustomKeyEventHandler(fn: (ev: KeyboardEvent) => boolean) {
       this.keyHandler = fn;
@@ -92,19 +103,31 @@ function memoryStorage() {
 
 const flush = () => new Promise((r) => setTimeout(r, 0));
 
-function setup(
+/** Sends typed text to the terminal and lets the engine finish an input it starts. */
+const send = async (x: { dataHandler?: (d: string) => void }, data: string) => {
+  x.dataHandler?.(data);
+  await flush();
+};
+
+async function setup(
   fonts: { ready: Promise<unknown> } = { ready: Promise.resolve() },
 ) {
   document.body.innerHTML = `
     <section class="term"><div id="term"></div></section>
     <button id="after" type="button">After</button>`;
   (document as unknown as { fonts: unknown }).fonts = fonts;
-  const engine: Engine = createEngine({ storage: memoryStorage() });
-  engine.start();
+  const sink: { term?: GameTerminal } = {};
+  const engine: Engine = createEngine({
+    storage: memoryStorage(),
+    onOutput: (e) => sink.term?.output(e),
+    onRead: (req) => sink.term?.read(req) ?? Promise.resolve(null),
+  });
+  await engine.start();
   const container = document.getElementById("term") as HTMLElement;
   const onResult = vi.fn();
   const execute = vi.spyOn(engine, "execute");
   const t = createTerminal({ container, engine, intro: [], onResult });
+  sink.term = t;
   const x = FakeTerminal.all[FakeTerminal.all.length - 1] as Fake;
   return { engine, container, onResult, execute, t, x };
 }
@@ -300,68 +323,144 @@ describe("cursorRow: the row recompute after a resize", () => {
 });
 
 describe("createTerminal (AC8, AC9)", () => {
-  it("runs xterm.js with screenReaderMode on", () => {
-    const { x } = setup();
+  it("runs xterm.js with screenReaderMode on", async () => {
+    const { x } = await setup();
     expect(x.options.screenReaderMode).toBe(true);
   });
 
   it("opens in #term after the fonts load", async () => {
-    const { x, container } = setup();
+    const { x, container } = await setup();
     await flush();
     expect(x.element).toBeDefined();
     expect(container.contains(x.element as HTMLElement)).toBe(true);
   });
 
   it("runs a typed line through the engine on Enter", async () => {
-    const { x, execute, onResult } = setup();
-    x.dataHandler?.("pwd\r");
+    const { x, execute, onResult } = await setup();
+    await send(x, "pwd\r");
     expect(execute).toHaveBeenCalledWith("pwd");
     expect(onResult).toHaveBeenCalledTimes(1);
   });
 
-  it("extra key Tab completes the line", () => {
-    const { x, t, execute } = setup();
-    x.dataHandler?.("pw");
+  it("writes the output of a command as the engine sends it (B15)", async () => {
+    const { x } = await setup();
+    await send(x, "echo hello\r");
+    // eslint-disable-next-line no-control-regex
+    const shown = x.written.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+    expect(shown).toContain("hello\r\n");
+    expect(shown.lastIndexOf("hello")).toBeGreaterThan(
+      shown.indexOf("echo hello"),
+    );
+  });
+
+  it("clears the screen when the engine sends a clear event", async () => {
+    const { x } = await setup();
+    await send(x, "echo before; clear; echo after\r");
+    const at = x.written.lastIndexOf("\x1b[H\x1b[2J\x1b[3J");
+    expect(at).toBeGreaterThan(-1);
+    expect(x.written.slice(at)).toContain("after");
+    expect(x.written.slice(at)).not.toContain("before");
+  });
+
+  it("keeps keys typed while an input runs and acts on them after it", async () => {
+    const { x, execute } = await setup();
+    x.dataHandler?.("echo one\r");
+    x.dataHandler?.("echo two\r");
+    await flush();
+    await flush();
+    expect(execute.mock.calls.map((c) => c[0])).toEqual([
+      "echo one",
+      "echo two",
+    ]);
+  });
+
+  it("Ctrl-C during sleep 100 echoes ^C and ends the command at once (B6)", async () => {
+    const { x, engine, execute } = await setup();
+    x.dataHandler?.("sleep 100\r");
+    await flush();
+    expect(engine.busy()).toBe(true);
+    const before = x.written.length;
+    x.dataHandler?.("\x03");
+    await flush();
+    await flush();
+    expect(x.written.slice(before)).toContain("^C\r\n");
+    expect(engine.busy()).toBe(false);
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(engine.state.lastCode).toBe(130);
+  });
+
+  it("Ctrl-Z and Ctrl-\\ echo ^Z and ^\\ and send TSTP and QUIT (B6)", async () => {
+    const { x, engine } = await setup();
+    const signal = vi.spyOn(engine, "signal");
+    for (const [key, echo, sig] of [
+      ["\x1a", "^Z", "TSTP"],
+      ["\x1c", "^\\", "QUIT"],
+    ]) {
+      x.dataHandler?.("sleep 100\r");
+      await flush();
+      const before = x.written.length;
+      x.dataHandler?.(key);
+      await flush();
+      await flush();
+      expect(x.written.slice(before)).toContain(echo);
+      expect(signal).toHaveBeenLastCalledWith(sig);
+    }
+  });
+
+  it("a signal key empties the keys typed ahead (B24)", async () => {
+    const { x, execute } = await setup();
+    x.dataHandler?.("sleep 100\r");
+    await flush();
+    x.dataHandler?.("echo ahead\r");
+    x.dataHandler?.("\x03");
+    await flush();
+    await flush();
+    expect(execute.mock.calls.map((c) => c[0])).toEqual(["sleep 100"]);
+  });
+
+  it("extra key Tab completes the line", async () => {
+    const { x, t, execute } = await setup();
+    await send(x, "pw");
     t.key("tab");
-    x.dataHandler?.("\r");
+    await send(x, "\r");
     expect(execute).toHaveBeenLastCalledWith("pwd ");
   });
 
-  it("extra keys Up and Down move through the history", () => {
-    const { x, t, execute } = setup();
-    x.dataHandler?.("pwd\r");
-    x.dataHandler?.("ls\r");
+  it("extra keys Up and Down move through the history", async () => {
+    const { x, t, execute } = await setup();
+    await send(x, "pwd\r");
+    await send(x, "ls\r");
     t.key("up");
     t.key("up");
     t.key("down");
-    x.dataHandler?.("\r");
+    await send(x, "\r");
     expect(execute).toHaveBeenLastCalledWith("ls");
   });
 
-  it("extra keys for symbols insert their text at the cursor", () => {
-    const { x, t, execute } = setup();
-    x.dataHandler?.("ls ");
+  it("extra keys for symbols insert their text at the cursor", async () => {
+    const { x, t, execute } = await setup();
+    await send(x, "ls ");
     for (const k of ["-", "/", "~", "|", ">", "$"]) t.key(k);
-    x.dataHandler?.("\r");
+    await send(x, "\r");
     expect(execute).toHaveBeenLastCalledWith("ls -/~|>$");
   });
 
-  it("Esc moves focus to the next control after the terminal", () => {
-    const { x } = setup();
+  it("Esc moves focus to the next control after the terminal", async () => {
+    const { x } = await setup();
     const ev = keydown({ key: "Escape" });
     expect(x.keyHandler?.(ev)).toBe(false);
     expect(document.activeElement?.id).toBe("after");
   });
 
-  it("Esc with a modifier stays in the terminal", () => {
-    const { x } = setup();
+  it("Esc with a modifier stays in the terminal", async () => {
+    const { x } = await setup();
     expect(x.keyHandler?.(keydown({ key: "Escape", shiftKey: true }))).toBe(
       true,
     );
   });
 
-  it("Ctrl-C with a selection copies it and does not interrupt", () => {
-    const { x, execute } = setup();
+  it("Ctrl-C with a selection copies it and does not interrupt", async () => {
+    const { x, execute } = await setup();
     const exec = vi.fn(() => true);
     (document as unknown as { execCommand: unknown }).execCommand = exec;
     x.selection = "hello";
@@ -371,14 +470,14 @@ describe("createTerminal (AC8, AC9)", () => {
     expect(execute).not.toHaveBeenCalled();
   });
 
-  it("Ctrl-C with no selection goes to the line editor", () => {
-    const { x } = setup();
+  it("Ctrl-C with no selection goes to the line editor", async () => {
+    const { x } = await setup();
     expect(x.keyHandler?.(keydown({ key: "c", ctrlKey: true }))).toBe(true);
   });
 
   it("opens even when the web font never loads (G-UX-4)", async () => {
     vi.useFakeTimers();
-    const { x } = setup({ ready: new Promise(() => {}) });
+    const { x } = await setup({ ready: new Promise(() => {}) });
     await vi.advanceTimersByTimeAsync(FONT_WAIT_MS - 1);
     expect(x.element).toBeUndefined();
     await vi.advanceTimersByTimeAsync(1);
@@ -388,7 +487,7 @@ describe("createTerminal (AC8, AC9)", () => {
   it("shows a message in #term when xterm.js cannot start (G-UX-1)", async () => {
     FakeTerminal.openError = new Error("no canvas");
     vi.spyOn(console, "error").mockImplementation(() => {});
-    const { container } = setup();
+    const { container } = await setup();
     await flush();
     const msg = container.querySelector('[role="alert"]');
     expect(msg).not.toBeNull();
@@ -451,11 +550,11 @@ describe("continuation input (AC1, AC10)", () => {
     // eslint-disable-next-line no-control-regex
     x.written.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
 
-  it("shows > twice for an if over three lines, then the output", () => {
-    const { x, execute } = setup();
-    x.dataHandler?.("if true; then\r");
-    x.dataHandler?.("echo seen\r");
-    x.dataHandler?.("fi\r");
+  it("shows > twice for an if over three lines, then the output", async () => {
+    const { x, execute } = await setup();
+    await send(x, "if true; then\r");
+    await send(x, "echo seen\r");
+    await send(x, "fi\r");
     const shown = plainWritten(x);
     expect(execute).toHaveBeenCalledTimes(1);
     expect(execute).toHaveBeenCalledWith("if true; then\necho seen\nfi");
@@ -465,58 +564,59 @@ describe("continuation input (AC1, AC10)", () => {
     expect(tail.lastIndexOf("seen")).toBeGreaterThan(tail.lastIndexOf("> "));
   });
 
-  it("does not call execute while the input is incomplete", () => {
-    const { x, execute } = setup();
-    x.dataHandler?.("echo 'open\r");
-    x.dataHandler?.("close'\r");
+  it("does not call execute while the input is incomplete", async () => {
+    const { x, execute } = await setup();
+    await send(x, "echo 'open\r");
+    await send(x, "close'\r");
     expect(execute).toHaveBeenCalledTimes(1);
     expect(execute).toHaveBeenCalledWith("echo 'open\nclose'");
   });
 
-  it("Ctrl-C at > drops the lines, prints ^C, and sets $? to 130", () => {
-    const { x, engine, execute } = setup();
+  it("Ctrl-C at > drops the lines, prints ^C, and sets $? to 130", async () => {
+    const { x, engine, execute } = await setup();
     const cancel = vi.spyOn(engine, "cancelInput");
-    x.dataHandler?.("if true; then\r");
-    x.dataHandler?.("\x03");
+    await send(x, "if true; then\r");
+    await send(x, "\x03");
     expect(cancel).toHaveBeenCalledTimes(1);
     expect(plainWritten(x)).toContain("^C");
     expect(engine.state.lastCode).toBe(130);
-    x.dataHandler?.("echo $?\r");
+    await send(x, "echo $?\r");
     expect(execute).toHaveBeenCalledTimes(1);
     expect(execute).toHaveBeenCalledWith("echo $?");
   });
 
-  it("Ctrl-C at the main prompt prints ^C and sets $? to 130", () => {
-    const { x, engine } = setup();
-    x.dataHandler?.("\x03");
+  it("Ctrl-C at the main prompt prints ^C and sets $? to 130", async () => {
+    const { x, engine } = await setup();
+    await send(x, "\x03");
     expect(plainWritten(x)).toContain("^C");
     expect(engine.state.lastCode).toBe(130);
   });
 
-  it("drops the kept lines when the game restarts (G-COR-7)", () => {
-    const { x, engine, execute, t } = setup();
-    x.dataHandler?.("if true; then" + "\r");
-    engine.reset();
+  it("drops the kept lines when the game restarts (G-COR-7)", async () => {
+    const { x, engine, execute, t } = await setup();
+    await send(x, "if true; then" + "\r");
+    await engine.reset();
     t.restart([]);
-    x.dataHandler?.("echo fresh" + "\r");
+    await send(x, "echo fresh" + "\r");
     expect(execute).toHaveBeenCalledTimes(1);
     expect(execute).toHaveBeenCalledWith("echo fresh");
   });
 
-  it("passes the column count to the engine as COLUMNS", () => {
-    const { x, engine } = setup();
+  it("passes the column count to the engine as COLUMNS", async () => {
+    const { x, engine } = await setup();
     x.cols = 40;
-    const res = engine.execute("echo $COLUMNS");
+    const res = await engine.execute("echo $COLUMNS");
     expect(res.chunks.map((c) => c.text).join("")).toBe("80\n");
-    x.dataHandler?.("echo $COLUMNS\r");
+    await send(x, "echo $COLUMNS\r");
     expect(plainWritten(x)).toContain("40");
   });
 
-  it("shows the save-failure line once when save() fails", () => {
+  it("shows the save-failure line once when save() fails", async () => {
     document.body.innerHTML = `<section class="term"><div id="term"></div></section>`;
     (document as unknown as { fonts: unknown }).fonts = {
       ready: Promise.resolve(),
     };
+    const sink: { term?: GameTerminal } = {};
     const engine = createEngine({
       storage: {
         getItem: () => null,
@@ -524,18 +624,549 @@ describe("continuation input (AC1, AC10)", () => {
           throw new Error("quota full");
         },
       },
+      onOutput: (e) => sink.term?.output(e),
     });
-    engine.start();
-    createTerminal({
+    await engine.start();
+    sink.term = createTerminal({
       container: document.getElementById("term") as HTMLElement,
       engine,
       intro: [],
       onResult: vi.fn(),
     });
     const x = FakeTerminal.all[FakeTerminal.all.length - 1] as Fake;
-    x.dataHandler?.("pwd\r");
+    await send(x, "pwd\r");
     expect(plainWritten(x).match(/progress could not be saved/g)?.length).toBe(
       1,
     );
+  });
+});
+
+// B4, B16, B17, B24, B27, B28: keyboard reads, hints, the live region, the
+// control keys, and output flow control.
+describe("keyboard input in the terminal (B4, B16, B17)", () => {
+  const plain = (x: Fake) =>
+    // eslint-disable-next-line no-control-regex
+    x.written.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+  const live = (c: HTMLElement) =>
+    c.querySelector('[aria-live="polite"]') as HTMLElement;
+  /** The text of the newest node of the live region (B17). */
+  const lastSaid = (c: HTMLElement) =>
+    live(c).lastElementChild?.textContent ?? "";
+
+  it("lets read v take typed keys, with echo", async () => {
+    const { x, engine } = await setup();
+    x.dataHandler?.("read v; echo got-$v\r");
+    await flush();
+    expect(engine.busy()).toBe(true);
+    const before = x.written.length;
+    x.dataHandler?.("hi");
+    expect(x.written.slice(before)).toContain("hi");
+    x.dataHandler?.("\r");
+    await flush();
+    await flush();
+    expect(engine.busy()).toBe(false);
+    expect(plain(x)).toContain("got-hi");
+  });
+
+  it("shows the keyboard hint once, before the wait", async () => {
+    const { x } = await setup();
+    x.dataHandler?.("cat\r");
+    await flush();
+    const hint =
+      "port-penguin: cat is reading the keyboard. Type input and press Enter; Ctrl-D ends the input, Ctrl-C stops cat.";
+    expect(plain(x)).toContain(hint);
+    x.dataHandler?.("\x04");
+    await flush();
+    await flush();
+    x.dataHandler?.("cat\r");
+    await flush();
+    x.dataHandler?.("\x04");
+    await flush();
+    await flush();
+    expect(plain(x).split(hint).length - 1).toBe(1);
+  });
+
+  it("shows no keyboard hint for a command in a script", async () => {
+    const { x } = await setup();
+    await send(x, "printf 'cat\\n' > s.sh\r");
+    x.dataHandler?.("bash s.sh\r");
+    await flush();
+    x.dataHandler?.("\x04");
+    await flush();
+    await flush();
+    expect(plain(x)).not.toContain("is reading the keyboard");
+  });
+
+  it("shows the not-finished hint once, before the first >", async () => {
+    const { x } = await setup();
+    const hint =
+      "port-penguin: the command is not finished. Type the rest, or press Ctrl-C to cancel.";
+    await send(x, "if true; then\r");
+    await send(x, "\x03");
+    await send(x, "if true; then\r");
+    await send(x, "\x03");
+    const shown = plain(x);
+    expect(shown.split(hint).length - 1).toBe(1);
+    expect(shown.indexOf(hint)).toBeLessThan(shown.indexOf("> "));
+  });
+
+  it("has one visually hidden live region", async () => {
+    const { container } = await setup();
+    const regions = container.querySelectorAll('[aria-live="polite"]');
+    expect(regions.length).toBe(1);
+    expect(regions[0].className).toBe("sr-only");
+  });
+
+  it("announces the not-finished text at >, once per prompt", async () => {
+    const { x, container } = await setup();
+    await send(x, "if true; then\r");
+    expect(live(container).textContent).toBe(
+      "Input not finished. Continue typing, or press Control C to cancel.",
+    );
+    live(container).textContent = "";
+    await send(x, "echo a\r");
+    // The same text is not said again at the same prompt.
+    expect(live(container).textContent).toBe("");
+  });
+
+  it("announces that a command waits for the keyboard", async () => {
+    const { x, container } = await setup();
+    x.dataHandler?.("cat\r");
+    await flush();
+    expect(lastSaid(container)).toBe("cat is waiting for keyboard input.");
+    x.dataHandler?.("\x04");
+    await flush();
+    await flush();
+  });
+
+  it("creates the live region with aria-atomic false and no other change after (B17)", async () => {
+    const { x, container } = await setup();
+    const region = live(container);
+    expect(region.getAttribute("role")).toBe("status");
+    expect(region.getAttribute("aria-live")).toBe("polite");
+    expect(region.getAttribute("aria-atomic")).toBe("false");
+    x.dataHandler?.("cat\r");
+    await flush();
+    x.dataHandler?.("\x04");
+    await flush();
+    await flush();
+    expect(region.getAttribute("role")).toBe("status");
+    expect(region.getAttribute("aria-live")).toBe("polite");
+    expect(region.getAttribute("aria-atomic")).toBe("false");
+  });
+
+  it("adds a new node at each keyboard wait and keeps at most 2 (AC15, B17)", async () => {
+    const { x, container } = await setup();
+    x.dataHandler?.("read a; read b\r");
+    await flush();
+    const region = live(container);
+    expect(region.childElementCount).toBe(1);
+    x.dataHandler?.("1\r");
+    await flush();
+    // The same text again, for the second `read`: a new node.
+    expect(region.childElementCount).toBe(2);
+    expect([...region.children].map((c) => c.textContent)).toEqual([
+      "read is waiting for keyboard input.",
+      "read is waiting for keyboard input.",
+    ]);
+    x.dataHandler?.("2\r");
+    await flush();
+    await flush();
+    x.dataHandler?.("read c\r");
+    await flush();
+    expect(region.childElementCount).toBeLessThanOrEqual(2);
+    x.dataHandler?.("\x04");
+    await flush();
+    await flush();
+  });
+
+  it("hints for character mode in its own flag (AC15, B16)", async () => {
+    const { x } = await setup();
+    const one =
+      "port-penguin: read is reading the keyboard. Press a key; Ctrl-C stops read.";
+    const line =
+      "port-penguin: read is reading the keyboard. Type input and press Enter; Ctrl-D ends the input, Ctrl-C stops read.";
+    x.dataHandler?.("read -n 1 k\r");
+    await flush();
+    expect(plain(x)).toContain(one);
+    expect(plain(x)).not.toContain(line);
+    x.dataHandler?.("a");
+    await flush();
+    await flush();
+    // The line-mode flag is separate: a line read still shows its hint.
+    x.dataHandler?.("read v\r");
+    await flush();
+    expect(plain(x)).toContain(line);
+    x.dataHandler?.("\x04");
+    await flush();
+    await flush();
+    // Each hint only once.
+    x.dataHandler?.("read -n 1 k\r");
+    await flush();
+    x.dataHandler?.("a");
+    await flush();
+    await flush();
+    expect(plain(x).split(one).length - 1).toBe(1);
+  });
+
+  it("says how many keys for read -n 3 and shows nothing for read -n 0 (AC15, B16)", async () => {
+    const { x, engine } = await setup();
+    x.dataHandler?.("read -n 0 z; echo zero\r");
+    await flush();
+    await flush();
+    expect(engine.busy()).toBe(false);
+    expect(plain(x)).not.toContain("is reading the keyboard");
+    x.dataHandler?.("read -n 3 k\r");
+    await flush();
+    expect(plain(x)).toContain(
+      "port-penguin: read is reading the keyboard. Press 3 keys; Ctrl-C stops read.",
+    );
+    x.dataHandler?.("abc");
+    await flush();
+    await flush();
+  });
+
+  it("Ctrl-D at an empty prompt prints exit and starts a new prompt (B27)", async () => {
+    const { x, execute, engine } = await setup();
+    await send(x, "\x04");
+    expect(execute).toHaveBeenCalledWith("exit");
+    expect(plain(x)).toContain("exit");
+    expect(plain(x)).toContain("cadet@");
+    // The history keeps no `exit` for Ctrl-D.
+    expect(engine.state.hist).not.toContain("exit");
+  });
+
+  it("Ctrl-D on a non-empty prompt line deletes the character under the cursor (B27)", async () => {
+    const { x, execute } = await setup();
+    await send(x, "echo ab");
+    await send(x, "\x1b[D\x1b[D");
+    await send(x, "\x04");
+    await send(x, "\r");
+    expect(execute).toHaveBeenLastCalledWith("echo b");
+  });
+
+  it("echoes the keys typed during a command and runs a typed line after it (B24)", async () => {
+    const { x, execute, engine } = await setup();
+    x.dataHandler?.("sleep 100\r");
+    await flush();
+    const before = x.written.length;
+    x.dataHandler?.("pwd");
+    expect(x.written.slice(before)).toContain("pwd");
+    x.dataHandler?.("\r");
+    engine.signal("INT");
+    await flush();
+    await flush();
+    // A signal from the engine does not empty the type-ahead; the key does.
+    expect(execute.mock.calls.map((c) => c[0])).toEqual(["sleep 100", "pwd"]);
+  });
+});
+
+describe("the control keys of the extra-keys bar (B28, AC13)", () => {
+  const html = readFileSync(resolve(__dirname, "../../index.html"), "utf8");
+
+  it("index.html has ^C and ^D first in the bar, with labels", () => {
+    const keys = /<div class="keys"[\s\S]*?<\/div>/.exec(html)?.[0] ?? "";
+    const first = [...keys.matchAll(/data-k="([^"]+)"/g)].map((m) => m[1]);
+    expect(first.slice(0, 2)).toEqual(["ctrl-c", "ctrl-d"]);
+    expect(keys).toContain('aria-label="^C, Control C: stop the command"');
+    expect(keys).toContain('aria-label="^D, Control D: end of input"');
+    // Label in Name (WCAG 2.5.3): the accessible name starts with the visible text.
+    expect(keys).toContain('aria-label="^C, ');
+    expect(keys).toContain('aria-label="^D, ');
+  });
+
+  function wire(t: GameTerminal) {
+    document.body.insertAdjacentHTML(
+      "beforeend",
+      `<div id="keys"><button type="button" data-k="ctrl-c">^C</button><button type="button" data-k="ctrl-d">^D</button></div>`,
+    );
+    const bar = document.getElementById("keys") as HTMLElement;
+    bindExtraKeys(bar, t);
+    return (k: string) =>
+      bar
+        .querySelector(`[data-k="${k}"]`)
+        ?.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 0 }));
+  }
+
+  it("^C stops sleep 100 with status 130", async () => {
+    const { x, t, engine } = await setup();
+    const press = wire(t);
+    x.dataHandler?.("sleep 100\r");
+    await flush();
+    press("ctrl-c");
+    await flush();
+    await flush();
+    expect(engine.busy()).toBe(false);
+    expect(engine.state.lastCode).toBe(130);
+  });
+
+  it("^C at a prompt with typed text gives ^C and a new prompt", async () => {
+    const { x, t, engine } = await setup();
+    const press = wire(t);
+    await send(x, "echo half");
+    press("ctrl-c");
+    await flush();
+    expect(x.written).toContain("^C");
+    expect(engine.state.lastCode).toBe(130);
+  });
+
+  it("^D ends cat", async () => {
+    const { x, t, engine } = await setup();
+    const press = wire(t);
+    x.dataHandler?.("cat\r");
+    await flush();
+    x.dataHandler?.("abc\r");
+    await flush();
+    press("ctrl-d");
+    await flush();
+    await flush();
+    expect(engine.busy()).toBe(false);
+    expect(engine.state.lastCode).toBe(0);
+  });
+
+  it("^D at an empty prompt runs exit", async () => {
+    const { t, execute } = await setup();
+    const press = wire(t);
+    press("ctrl-d");
+    await flush();
+    await flush();
+    expect(execute).toHaveBeenCalledWith("exit");
+  });
+});
+
+describe("the bar while start() runs ~/.bashrc (B28, AC13, A1)", () => {
+  /** An engine whose `.bashrc` runs `sleep 100`, on a fake clock. */
+  async function rcEngine() {
+    const m = new Map<string, string>();
+    const storage = {
+      getItem: (k: string) => m.get(k) ?? null,
+      setItem: (k: string, v: string) => void m.set(k, v),
+    };
+    const first = createEngine({ clock: makeFakeClock(START_MS), storage });
+    await first.start();
+    await first.execute("printf 'sleep 100\n' > ~/.bashrc");
+    expect(m.get(SAVE_KEY)).toBeDefined();
+    return createEngine({ clock: makeFakeClock(START_MS), storage });
+  }
+
+  function bar() {
+    document.body.innerHTML = `<button id="after" type="button">After</button><div id="keys"><button type="button" data-k="ctrl-c">^C</button><button type="button" data-k="ctrl-d">^D</button><button type="button" data-k="tab">Tab</button></div>`;
+    const el = document.getElementById("keys") as HTMLElement;
+    const press = (k: string, type: "pointerdown" | "click") => {
+      const ev =
+        type === "click"
+          ? new MouseEvent("click", { bubbles: true, detail: 0 })
+          : new Event("pointerdown", { bubbles: true, cancelable: true });
+      el.querySelector(`[data-k="${k}"]`)?.dispatchEvent(ev);
+      return ev;
+    };
+    return { el, press };
+  }
+
+  it("^C stops .bashrc with the D19 note; ^D and the other keys do nothing; focus stays", async () => {
+    const engine = await rcEngine();
+    const { el, press } = bar();
+    const after = document.getElementById("after") as HTMLButtonElement;
+    after.focus();
+    const off = bindStartKeys(el, engine);
+    let lines: string[] | null = null;
+    const started = engine.start().then((out) => {
+      lines = out.map((l) => l.runs.map((r) => r.text).join(""));
+    });
+    await flush();
+    expect(engine.busy()).toBe(true);
+    press("ctrl-d", "click");
+    press("tab", "click");
+    const down = press("ctrl-d", "pointerdown");
+    expect(down.defaultPrevented).toBe(true);
+    await flush();
+    expect(engine.busy()).toBe(true);
+    expect(lines).toBeNull();
+    const c = press("ctrl-c", "pointerdown");
+    expect(c.defaultPrevented).toBe(true);
+    await started;
+    expect(engine.busy()).toBe(false);
+    expect(lines).toEqual([
+      "port-penguin: ~/.bashrc failed (interrupted); the shell started without it",
+    ]);
+    expect(document.activeElement).toBe(after);
+    off();
+  });
+
+  it("a keyboard press (click with detail 0) of ^C also stops it", async () => {
+    const engine = await rcEngine();
+    const { el, press } = bar();
+    bindStartKeys(el, engine);
+    const started = engine.start();
+    await flush();
+    press("ctrl-c", "click");
+    const out = await started;
+    expect(out.map((l) => l.runs.map((r) => r.text).join(""))[0]).toContain(
+      "interrupted",
+    );
+  });
+
+  it("does not act after the returned function runs", async () => {
+    const engine = await rcEngine();
+    const { el, press } = bar();
+    const signal = vi.spyOn(engine, "signal");
+    const off = bindStartKeys(el, engine);
+    off();
+    press("ctrl-c", "pointerdown");
+    press("ctrl-c", "click");
+    expect(signal).not.toHaveBeenCalled();
+  });
+});
+
+describe("background jobs in the terminal (B9, B13, B17)", () => {
+  const plain = (x: Fake) =>
+    // eslint-disable-next-line no-control-regex
+    x.written.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+  const live = (c: HTMLElement) =>
+    c.querySelector('[aria-live="polite"]') as HTMLElement;
+  /** The text of the newest node of the live region (B17). */
+  const lastSaid = (c: HTMLElement) =>
+    live(c).lastElementChild?.textContent ?? "";
+  const later = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+  it("writes background output on new lines, then draws the prompt and the edited line again (B13)", async () => {
+    const { x, engine } = await setup();
+    x.dataHandler?.("{ sleep 0.05; echo bg-out; } &\r");
+    await flush();
+    x.dataHandler?.("abc");
+    const before = x.written.length;
+    await later(150);
+    const added = x.written.slice(before);
+    expect(added).toContain("bg-out");
+    // The prompt and the line come after the output, as the last thing written.
+    const prompt = engine
+      .prompt()
+      .map((r) => r.text)
+      .join("");
+    // eslint-disable-next-line no-control-regex
+    const plainAdded = added.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+    expect(plainAdded.indexOf("bg-out")).toBeLessThan(
+      plainAdded.indexOf(prompt + "abc"),
+    );
+    expect(plainAdded.endsWith(prompt + "abc\r")).toBe(true);
+  });
+
+  it("puts the cursor back where it was after background output (B13)", async () => {
+    const { x, engine } = await setup();
+    x.dataHandler?.("{ sleep 0.05; echo bg-out; } &\r");
+    await flush();
+    x.dataHandler?.("abc");
+    x.dataHandler?.("\x1b[D");
+    x.dataHandler?.("\x1b[D");
+    const before = x.written.length;
+    await later(150);
+    const added = x.written.slice(before);
+    const promptWidth = width(
+      engine
+        .prompt()
+        .map((r) => r.text)
+        .join(""),
+    );
+    // The cursor is after the first character of the line.
+    expect(added.endsWith(`\r\x1b[${promptWidth + 1}C`)).toBe(true);
+  });
+
+  it("does not redraw the prompt for output while a command runs", async () => {
+    const { x, engine } = await setup();
+    x.dataHandler?.("echo one; sleep 0.05; echo two\r");
+    await flush();
+    expect(engine.busy()).toBe(true);
+    await later(150);
+    const text = plain(x);
+    expect(text).toContain("one");
+    expect(text).toContain("two");
+    // No prompt was drawn between the two lines of output.
+    expect(text.slice(text.indexOf("one"), text.indexOf("two"))).not.toContain(
+      "cadet@",
+    );
+  });
+
+  it("shows the Done notice before the next prompt and announces it (B9, B17)", async () => {
+    const { x, container } = await setup();
+    x.dataHandler?.("sleep 0.05 &\r");
+    await flush();
+    await later(150);
+    expect(plain(x)).not.toContain("Done");
+    x.dataHandler?.("\r");
+    await flush();
+    expect(plain(x)).toContain("[1]+  Done                    sleep 0.05");
+    expect(lastSaid(container)).toBe("Job 1 done");
+  });
+
+  it("shows the Stopped line at once for Ctrl-Z and announces it (B9, B17)", async () => {
+    const { x, engine, container } = await setup();
+    x.dataHandler?.("sleep 100\r");
+    await flush();
+    expect(engine.busy()).toBe(true);
+    x.dataHandler?.("\x1a");
+    await flush();
+    await flush();
+    expect(engine.busy()).toBe(false);
+    expect(plain(x)).toContain("^Z");
+    expect(plain(x)).toContain("[1]+  Stopped                 sleep 100");
+    expect(lastSaid(container)).toBe("Job 1 stopped");
+    expect(engine.state.lastCode).toBe(148);
+    await engine.reset();
+  });
+
+  it("flow control also works for a job that writes at the prompt", async () => {
+    const { x, engine } = await setup();
+    x.holdWrites = true;
+    x.dataHandler?.("yes &\r");
+    await flush();
+    await later(30);
+    // xterm holds its writes: the job waits instead of growing the page memory.
+    const held = x.written.length;
+    await later(30);
+    expect(x.written.length - held).toBeLessThan(600_000);
+    x.holdWrites = false;
+    for (const f of x.pending.splice(0)) f();
+    await engine.reset();
+  });
+});
+
+describe("output flow control (B15)", () => {
+  it("gives a promise while xterm is more than 256 KB behind, and ends it when xterm catches up", async () => {
+    const { x, t } = await setup();
+    x.holdWrites = true;
+    const chunk = (n: number) => ({
+      kind: "chunk" as const,
+      chunk: { stream: "stdout" as const, text: "a".repeat(n) },
+    });
+    expect(t.output(chunk(100 * 1024))).toBeUndefined();
+    const held = t.output(chunk(200 * 1024));
+    expect(held).toBeInstanceOf(Promise);
+    let freed = false;
+    void (held as Promise<void>).then(() => (freed = true));
+    await flush();
+    expect(freed).toBe(false);
+    // xterm writes the chunks: 300 KB fall to 0.
+    x.pending.splice(0).forEach((cb) => cb());
+    await flush();
+    expect(freed).toBe(true);
+  });
+
+  it("stops yes from growing the page memory: the engine waits for xterm", async () => {
+    const { x, engine } = await setup();
+    x.holdWrites = true;
+    x.dataHandler?.("yes\r");
+    await new Promise((r) => setTimeout(r, 50));
+    const held = x.written.length;
+    await new Promise((r) => setTimeout(r, 50));
+    // xterm has not written; the engine wrote about 256 KB and waits.
+    expect(x.written.length).toBe(held);
+    expect(held).toBeLessThan(2 * 1024 * 1024);
+    expect(engine.busy()).toBe(true);
+    x.dataHandler?.("\x03");
+    x.holdWrites = false;
+    x.pending.splice(0).forEach((cb) => cb());
+    await flush();
+    await flush();
+    expect(engine.busy()).toBe(false);
   });
 });

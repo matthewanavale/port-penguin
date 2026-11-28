@@ -6,11 +6,30 @@ import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
 import type { Engine, ExecResult } from "../engine/index";
 import type { OutLine } from "../engine/output";
-import { renderLines, renderRuns, themeFromCss } from "./ansi";
+import type { OutputEvent, ReadRequest } from "../engine/shell/io";
+import {
+  createChunkRenderer,
+  renderLines,
+  renderRuns,
+  themeFromCss,
+} from "./ansi";
 import { createLineEditor } from "./lineEditor";
 import type { EditorAction } from "./lineEditor";
+import { Tty } from "./tty";
 
 export interface GameTerminal {
+  /**
+   * Command output from the engine (B15): `main.ts` connects this to the
+   * `onOutput` of `createEngine`. A chunk is written at once; `clear` clears
+   * the screen. It gives a promise while xterm is more than 256 KB behind, so
+   * the engine waits (flow control, as a tty blocks a fast writer).
+   */
+  output(event: OutputEvent): void | Promise<void>;
+  /**
+   * The keyboard read of a command (B4): `main.ts` connects this to the
+   * `onRead` of `createEngine`.
+   */
+  read(req: ReadRequest): Promise<string | null>;
   /** Writes lines above the prompt (panel messages). */
   print(lines: OutLine[]): void;
   /** Clears the screen and keeps the line being typed. */
@@ -32,6 +51,28 @@ export interface TerminalOptions {
   /** Called after each command line, for the panel. */
   onResult(result: ExecResult): void;
 }
+
+/** The keys that send a signal to the running job (B6), and what the terminal echoes. */
+const SIGNAL_KEYS: Record<string, { sig: string; echo: string }> = {
+  // The tty echoes the key only. The engine writes what bash writes next: a
+  // newline, `Quit (core dumped)`, or the `Stopped` line (which starts with one).
+  "\x03": { sig: "INT", echo: "^C" },
+  "\x1a": { sig: "TSTP", echo: "^Z" },
+  "\x1c": { sig: "QUIT", echo: "^\\" },
+};
+
+/** How much output xterm may hold before the engine must wait (B15). */
+export const OUTPUT_LIMIT = 256 * 1024;
+
+/** B16 (b): the first time per page load that `> ` shows. */
+export const NOT_FINISHED_HINT =
+  "port-penguin: the command is not finished. Type the rest, or press Ctrl-C to cancel.";
+
+/** B17: the texts for screen readers. */
+export const SR_NOT_FINISHED =
+  "Input not finished. Continue typing, or press Control C to cancel.";
+export const srWaiting = (cmd: string): string =>
+  `${cmd || "The command"} is waiting for keyboard input.`;
 
 const FOCUSABLE =
   'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
@@ -236,42 +277,140 @@ export function createTerminal(opts: TerminalOptions): GameTerminal {
   /** Lines of an input that is not complete yet (shown with `> `). */
   let kept: string[] = [];
 
-  function run(actions: EditorAction[]): string {
-    let out = "";
-    for (const a of actions) {
-      if (a.type === "submit") {
-        out += endInput(a.line);
-        kept.push(a.line);
-        const text = kept.join("\n");
-        if (!engine.isComplete(text)) {
-          // Draw `> ` at once, so a pasted multi-line input keeps its order.
-          out += renderRuns(engine.prompt());
-          continue;
-        }
-        kept = [];
-        engine.setColumns(term.cols);
-        const res = engine.execute(text);
-        if (res.cleared) out += CLEAR;
-        out += renderLines(res.lines);
-        opts.onResult(res);
-      } else if (a.type === "interrupt") {
-        out += endInput(a.line, "^C");
-        kept = [];
-        engine.cancelInput();
-      } else if (a.type === "clear") {
-        out += CLEAR;
-        rowsAbove = 0;
-      } else {
-        out += endInput(a.line);
-        out += renderLines([
-          { style: "dim", runs: [{ text: a.items.join("  ") }] },
-        ]);
-      }
+  const chunks = createChunkRenderer();
+
+  /** Characters that xterm was given and has not written yet (B15 flow control). */
+  let behind = 0;
+  let waiters: (() => void)[] = [];
+
+  /** One action that does not run a command (the listing, Ctrl-C, Ctrl-L). */
+  function runOne(a: EditorAction): string {
+    if (a.type === "interrupt") {
+      const out = endInput(a.line, "^C");
+      kept = [];
+      engine.cancelInput();
+      return out;
     }
+    if (a.type === "clear") {
+      rowsAbove = 0;
+      return CLEAR;
+    }
+    if (a.type === "submit" || a.type === "eof") return "";
+    let out = endInput(a.line);
+    out += renderLines([
+      { style: "dim", runs: [{ text: a.items.join("  ") }] },
+    ]);
     return out;
   }
 
-  term.onData((data) => {
+  /** The editor actions that do not run a command, as one string. */
+  const run = (actions: EditorAction[]): string =>
+    actions.map((a) => runOne(a)).join("");
+
+  /**
+   * True while an input runs. Ctrl-C, Ctrl-Z, and Ctrl-\\ then go to the job as
+   * signals (B6); other keys go to the tty: a command that reads the keyboard
+   * gets them, and the rest is type-ahead (B24).
+   */
+  let running = false;
+  const tty = new Tty();
+  /** True when the cursor is at the start of a row (a hint then needs no line break). */
+  let atLineStart = true;
+
+  // B17: one visually hidden live region. Each announcement adds a new child
+  // node (so a repeated text is said again); the region keeps the 2 newest.
+  // `aria-atomic="false"` is set once, here: the role makes the region atomic
+  // by default, and an atomic region reads every child again at each change.
+  const live = document.createElement("div");
+  live.className = "sr-only";
+  live.setAttribute("aria-live", "polite");
+  live.setAttribute("role", "status");
+  live.setAttribute("aria-atomic", "false");
+  container.appendChild(live);
+  let said = new Set<string>();
+  /** `again`: the text is said at each call (a keyboard wait); else once per prompt. */
+  const announce = (text: string, again = false): void => {
+    if (!again) {
+      if (said.has(text)) return;
+      said.add(text);
+    }
+    const node = document.createElement("div");
+    node.textContent = text;
+    live.appendChild(node);
+    while (live.childElementCount > 2) live.firstElementChild?.remove();
+  };
+
+  /** B16 (b): once per page load. */
+  let notFinishedShown = false;
+
+  const dim = (text: string): string =>
+    renderLines([{ style: "dim", runs: [{ text }] }]);
+
+  /** Runs one complete input and writes its game lines (B15: the output came as it ran). */
+  async function execute(text: string, leave: boolean): Promise<void> {
+    engine.setColumns(term.cols);
+    chunks.reset();
+    const histLen = engine.state.hist.length;
+    const res = await engine.execute(text);
+    // Ctrl-D at the prompt is not a typed command: the history keeps no `exit` for it.
+    if (leave && engine.state.hist.length > histLen) engine.state.hist.pop();
+    let out = chunks.finish();
+    // B9: the job notices come just before the next prompt, as in bash.
+    const notices = engine.notices();
+    const shown = notices.filter((n) => n.text);
+    if (shown.length)
+      out += renderLines(shown.map((n) => ({ runs: [{ text: n.text }] })));
+    out += renderLines(res.lines);
+    atLineStart = true;
+    if (out) term.write(out);
+    said = new Set();
+    // B17: each notice is announced once.
+    for (const n of notices) announce(n.say);
+    opts.onResult(res);
+  }
+
+  /**
+   * Runs the editor actions in order. A complete input goes to the engine; its
+   * output is written as it comes (`output`), then its game lines.
+   */
+  async function perform(actions: EditorAction[]): Promise<void> {
+    let out = "";
+    for (const a of actions) {
+      if (a.type === "eof") {
+        // B27: Ctrl-D on an empty line at the top prompt acts as `exit`.
+        if (kept.length) continue;
+        term.write(out + endInput("exit"));
+        out = "";
+        await execute("exit", true);
+        continue;
+      }
+      if (a.type !== "submit") {
+        out += runOne(a);
+        continue;
+      }
+      out += endInput(a.line);
+      kept.push(a.line);
+      const text = kept.join("\n");
+      if (!engine.isComplete(text)) {
+        // Draw `> ` at once, so a pasted multi-line input keeps its order.
+        if (!notFinishedShown) {
+          notFinishedShown = true;
+          out += dim(NOT_FINISHED_HINT);
+        }
+        out += renderRuns(engine.prompt());
+        announce(SR_NOT_FINISHED);
+        continue;
+      }
+      kept = [];
+      term.write(out);
+      out = "";
+      await execute(text, false);
+    }
+    if (out) term.write(out);
+  }
+
+  /** Handles one piece of typed or pasted text at the prompt. */
+  async function handle(data: string): Promise<void> {
     const before = editor.line,
       beforeCursor = editor.cursor;
     const actions = editor.input(data);
@@ -290,8 +429,46 @@ export function createTerminal(opts: TerminalOptions): GameTerminal {
       term.write(typed.out);
       return;
     }
-    term.write(run(actions) + draw(editor.line, editor.cursor));
-  });
+    if (!actions.some((a) => a.type === "submit" || a.type === "eof")) {
+      term.write(run(actions) + draw(editor.line, editor.cursor));
+      return;
+    }
+    running = true;
+    try {
+      await perform(actions);
+    } finally {
+      running = false;
+    }
+    term.write(draw(editor.line, editor.cursor));
+    atLineStart = false;
+    // Keys typed while the job ran start the next prompt (B24).
+    const next = tty.takeAhead();
+    if (next) await handle(next);
+  }
+
+  /** Keys from the keyboard or the extra-keys bar. */
+  function onKeys(data: string): void {
+    if (running) {
+      const key = SIGNAL_KEYS[data];
+      if (key) {
+        // As a tty does, the signal key empties the type-ahead (B24).
+        tty.flush();
+        term.write(key.echo);
+        atLineStart = false;
+        engine.signal(key.sig);
+        return;
+      }
+      const echo = tty.feed(data);
+      if (echo) {
+        term.write(echo);
+        atLineStart = echo.endsWith("\n");
+      }
+      return;
+    }
+    void handle(data);
+  }
+
+  term.onData(onKeys);
 
   function focusNext(): void {
     const all = Array.from(document.querySelectorAll<HTMLElement>(FOCUSABLE));
@@ -388,6 +565,57 @@ export function createTerminal(opts: TerminalOptions): GameTerminal {
     });
 
   return {
+    output(event) {
+      /** Writes to xterm and gives the flow-control promise (B15). */
+      const send = (data: string): void | Promise<void> => {
+        behind += data.length;
+        term.write(data, () => {
+          behind -= data.length;
+          if (behind <= OUTPUT_LIMIT) {
+            const w = waiters;
+            waiters = [];
+            for (const f of w) f();
+          }
+        });
+        if (behind > OUTPUT_LIMIT)
+          return new Promise<void>((resolve) => waiters.push(resolve));
+      };
+      if (event.kind === "clear") {
+        chunks.reset();
+        rowsAbove = 0;
+        // B13: with no input running the prompt and the line come again.
+        if (running) {
+          term.write(CLEAR);
+          atLineStart = true;
+        } else term.write(CLEAR + draw(editor.line, editor.cursor));
+        return;
+      }
+      if (!running) {
+        // B13: a background job writes while the player edits a line. The
+        // output goes on new lines, then the prompt and the line come again,
+        // with the cursor where it was.
+        const text = chunks.push(event.chunk) + chunks.finish();
+        if (!text) return;
+        let out = rowsAbove > 0 ? `\x1b[${rowsAbove}A` : "";
+        out += "\r\x1b[J" + text;
+        rowsAbove = 0;
+        atLineStart = false;
+        return send(out + draw(editor.line, editor.cursor));
+      }
+      const text = chunks.push(event.chunk);
+      if (event.chunk.text) atLineStart = event.chunk.text.endsWith("\n");
+      if (!text) return;
+      return send(text);
+    },
+    read(req) {
+      // B16 (a): the hint comes before the wait, on a row of its own.
+      if (req.hint) {
+        term.write((atLineStart ? "" : "\r\n") + dim(req.hint));
+        atLineStart = true;
+      }
+      announce(srWaiting(req.cmd ?? ""), true);
+      return tty.read(req);
+    },
     print(lines) {
       let out = rowsAbove > 0 ? `\x1b[${rowsAbove}A` : "";
       out += "\r\x1b[J" + renderLines(lines);
@@ -409,6 +637,20 @@ export function createTerminal(opts: TerminalOptions): GameTerminal {
       redraw();
     },
     key(k) {
+      if (k === "ctrl-c") {
+        onKeys("\x03");
+        return;
+      }
+      if (k === "ctrl-d") {
+        onKeys("\x04");
+        return;
+      }
+      if (running) {
+        // While a command runs, the keys go to the tty (B24); up and down have no use.
+        if (k === "tab") onKeys("\t");
+        else if (k.length === 1) onKeys(k);
+        return;
+      }
       let out = "";
       if (k === "tab") out = run(editor.complete());
       else if (k === "up") editor.historyMove(-1);
@@ -419,6 +661,39 @@ export function createTerminal(opts: TerminalOptions): GameTerminal {
     focus() {
       term.focus();
     },
+  };
+}
+
+/**
+ * B28 (A1): the bar during `start()`. `^C` sends SIGINT to the engine, which
+ * stops `~/.bashrc`; every other key does nothing. A press does not move
+ * focus. Gives the function that removes the binding.
+ */
+export function bindStartKeys(
+  bar: HTMLElement,
+  engine: Pick<Engine, "signal">,
+): () => void {
+  const keyOf = (e: Event) =>
+    (e.target as Element | null)?.closest<HTMLElement>("button[data-k]");
+  const press = (e: Event): void => {
+    const b = keyOf(e);
+    if (b?.dataset.k === "ctrl-c") engine.signal("INT");
+  };
+  const down = (e: Event): void => {
+    if (!keyOf(e)) return;
+    e.preventDefault();
+    press(e);
+  };
+  const click = (e: Event): void => {
+    // A pointer press was handled on pointerdown; a keyboard press is a click with detail 0.
+    if ((e as MouseEvent).detail !== 0) return;
+    press(e);
+  };
+  bar.addEventListener("pointerdown", down);
+  bar.addEventListener("click", click);
+  return () => {
+    bar.removeEventListener("pointerdown", down);
+    bar.removeEventListener("click", click);
   };
 }
 

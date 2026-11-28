@@ -1,5 +1,6 @@
 // D13, D14: a shell context. The prompt shell is backed by the saved state;
 // copies (subshells, $( ), pipeline stages, scripts) are plain objects.
+import { clockNow } from "../clock";
 import { nul } from "../nullmap";
 import { LimitStop, LIM } from "./limits";
 import type { IO } from "./io";
@@ -69,6 +70,8 @@ export class Context {
   line = 0;
   lastArg = "";
   pipestatus: number[] = [0];
+  /** `$!`: the id of the last background job (B9). */
+  lastBg = "";
   io!: IO;
   /** True in the prompt shell and in `bash -i`. */
   interactive = false;
@@ -78,7 +81,7 @@ export class Context {
   loopDepth = 0;
   /** Depth of `source` in this context (`return` is allowed in it). */
   sourceDepth = 0;
-  seconds = Date.now();
+  seconds = clockNow();
 
   protected _cwd = HOME;
   protected _oldpwd = HOME;
@@ -122,6 +125,7 @@ export class Context {
     c.line = this.line;
     c.lastArg = this.lastArg;
     c.pipestatus = this.pipestatus.slice();
+    c.lastBg = this.lastBg;
     c.io = this.io;
     c.interactive = this.interactive;
     c.noErr = this.noErr;
@@ -212,7 +216,7 @@ export class Context {
       case "RANDOM":
         return String(Math.floor(Math.random() * 32768));
       case "SECONDS":
-        return String(Math.floor((Date.now() - this.seconds) / 1000));
+        return String(Math.floor((clockNow() - this.seconds) / 1000));
       case "FUNCNAME":
         return this.frames.length
           ? this.frames[this.frames.length - 1].name

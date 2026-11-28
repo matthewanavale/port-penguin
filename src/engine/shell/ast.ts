@@ -60,6 +60,8 @@ interface Base {
   line: number;
   redirs?: Redir[];
   bg?: boolean;
+  /** The source text of a node that ends with `&`, for the job table (B9). */
+  text?: string;
 }
 
 export interface Simple extends Base {
@@ -92,6 +94,8 @@ export interface For extends Base {
   name: string;
   words: Word[] | null;
   body: Node[];
+  /** `select NAME in WORDS` (B4): the same shape, a menu loop. */
+  select?: true;
 }
 export interface CFor extends Base {
   type: "cfor";

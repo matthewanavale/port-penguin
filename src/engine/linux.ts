@@ -5,6 +5,7 @@
 // grep 3.11, and procps on Ubuntu 24.04, where a reference case covers them.
 // The commands of the game itself (`man`, `hint`, `help`, the process list,
 // `curl`, `docker`) keep their run-1 text.
+import { clockNow, clockDate } from "./clock";
 import { NGINX_HTML, USR_BIN } from "./content";
 import { compose } from "./compose";
 import { docker, findImg } from "./docker";
@@ -17,12 +18,14 @@ import { sha256 } from "./sha256";
 import { nul } from "./nullmap";
 import { d, f, HOME, HOST, S, nulTree } from "./state";
 import type { DirNode, FileNode, FsNode, Image } from "./state";
-import { BUILTINS } from "./shell/builtins";
+import { BUILTINS, signalJob, signalName } from "./shell/builtins";
 import type { Context } from "./shell/context";
 import { termCols } from "./shell/context";
-import type { Interp } from "./shell/interp";
+import type { Proc } from "./shell/proc";
 import type { CmdFn, Host, IO } from "./shell/io";
 import { LIM } from "./shell/limits";
+import { streamLines } from "./shell/stream";
+import { SIGNALS } from "./shell/sched";
 import {
   canWrite,
   readPath,
@@ -48,9 +51,6 @@ import {
 
 void sha256;
 
-/** `clear` sets this; the engine reads it after the input and resets it. */
-export const screen = { cleared: false };
-
 /* ---------- small helpers ---------- */
 
 /** GNU `quoteaf`: the file name in single quotes, as in `ls: cannot access 'x'`. */
@@ -72,7 +72,7 @@ const cmpStr = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 
 /** The year of `now`, for the run-1 file time of nodes without `mtime` (D18). */
 function run1Time(): number {
-  return Date.UTC(new Date(Date.now()).getUTCFullYear(), 10, 24, 9, 0);
+  return Date.UTC(clockDate().getUTCFullYear(), 10, 24, 9, 0);
 }
 export const mtimeMs = (n: FsNode): number => n.mtime ?? run1Time();
 
@@ -114,7 +114,7 @@ interface Missing {
 }
 
 /** Walks a path the way `stat` does, with Linux error texts. */
-function lookup(sh: Interp, p: string): Found | Missing {
+function lookup(sh: Proc, p: string): Found | Missing {
   const abs = sh.abs(p);
   // The device files that redirects know: they are not in the tree.
   if (/^\/dev\/(null|stdin|stdout|stderr)$/.test(abs))
@@ -188,20 +188,20 @@ function human(bytes: number): string {
 }
 
 /** The text of a file for a command; writes the error line on failure. */
-function readFileArg(
+async function readFileArg(
   cmd: string,
-  sh: Interp,
+  sh: Proc,
   io: IO,
   name: string,
   how: (e: string) => string = (e) => `${name}: ${e}`,
-): string | null {
-  if (name === "-") return io.in.readAll();
+): Promise<string | null> {
+  if (name === "-") return await io.in.readAll(sh);
   const r = lookup(sh, name);
   if (!isFound(r)) {
     errOut(io, cmd, how(r.err));
     return null;
   }
-  const got = readPath(r.abs, io);
+  const got = await readPath(r.abs, io);
   if ("err" in got) {
     errOut(io, cmd, how(got.err));
     return null;
@@ -273,7 +273,7 @@ const MONTHS = [
 /** `ls -l` time: month, day, then the time or, for old files, the year. */
 function lsTime(ms: number): string {
   const t = new Date(ms);
-  const now = Date.now();
+  const now = clockNow();
   const day = String(t.getUTCDate()).padStart(2);
   const head = `${MONTHS[t.getUTCMonth()]} ${day} `;
   const recent = ms <= now + 3600_000 && now - ms < 182.5 * 86400_000;
@@ -649,7 +649,7 @@ const ls: CmdFn = (argv0, sh, io) => {
 
 /* ---------- cat, head, tail, wc ---------- */
 
-const cat: CmdFn = (argv, sh, io) => {
+const cat: CmdFn = async (argv, sh, io) => {
   const r = opts(io, "cat", argv, "AbeEnstTuv", {
     "show-all": ["A", false],
     "number-nonblank": ["b", false],
@@ -670,8 +670,36 @@ const cat: CmdFn = (argv, sh, io) => {
   let code = 0;
   let lineNo = 0;
   let prevBlank = false;
+  let out = "";
+  const one = (line: string, nl: boolean) => {
+    const blank = line === "";
+    if (squeeze && blank && prevBlank) return;
+    prevBlank = blank;
+    let s = tabs ? line.replace(/\t/g, "^I") : line;
+    if (ends && nl) s += "$";
+    if (nonblank ? !blank : number) s = String(++lineNo).padStart(6) + "\t" + s;
+    out += s + (nl ? "\n" : "");
+  };
   for (const name of r.rest.length ? r.rest : ["-"]) {
-    if (name !== "-") {
+    if (name === "-") {
+      // B26: standard input is a stream. Each chunk goes out as it comes.
+      if (!fancy) {
+        for (;;) {
+          const c = await io.in.readChunk(undefined, sh);
+          if (c === null) break;
+          io.out.write(c);
+          await sh.drain();
+        }
+      } else {
+        await streamLines(io.in, sh, (lines, lastPart) => {
+          lines.forEach((l) => one(l, !lastPart));
+          io.out.write(out);
+          out = "";
+        });
+      }
+      continue;
+    }
+    {
       const f1 = lookup(sh, name);
       if (isFound(f1) && f1.node.t === "d") {
         errOut(io, "cat", `${name}: Is a directory`);
@@ -679,7 +707,7 @@ const cat: CmdFn = (argv, sh, io) => {
         continue;
       }
     }
-    const t = readFileArg("cat", sh, io, name);
+    const t = await readFileArg("cat", sh, io, name);
     if (t === null) {
       code = 1;
       continue;
@@ -691,20 +719,10 @@ const cat: CmdFn = (argv, sh, io) => {
     }
     const parts = text.split("\n");
     const last = parts.pop() as string;
-    let out = "";
-    const one = (line: string, nl: boolean) => {
-      const blank = line === "";
-      if (squeeze && blank && prevBlank) return;
-      prevBlank = blank;
-      let s = tabs ? line.replace(/\t/g, "^I") : line;
-      if (ends && nl) s += "$";
-      if (nonblank ? !blank : number)
-        s = String(++lineNo).padStart(6) + "\t" + s;
-      out += s + (nl ? "\n" : "");
-    };
     for (const line of parts) one(line, true);
     if (last !== "") one(last, false);
     io.out.write(out);
+    out = "";
   }
   return code;
 };
@@ -733,7 +751,7 @@ function parseCount(
 }
 
 function headTail(which: "head" | "tail"): CmdFn {
-  return (argv, sh, io) => {
+  return async (argv, sh, io) => {
     let count = { n: 10, plus: false, minus: false };
     let bytes = false;
     let quiet = false;
@@ -807,7 +825,15 @@ function headTail(which: "head" | "tail"): CmdFn {
     let firstOut = true;
     for (const name of names) {
       let text: string | null;
-      if (name === "-") text = io.in.readAll();
+      if (name === "-" && which === "head" && !count.minus) {
+        // B26: `head` reads standard input as a stream and stops when it has enough.
+        if (header)
+          io.out.write(`${firstOut ? "" : "\n"}==> standard input <==\n`);
+        firstOut = false;
+        await headStream(io, sh, count.n, bytes);
+        continue;
+      }
+      if (name === "-") text = await io.in.readAll(sh);
       else {
         const f1 = lookup(sh, name);
         if (!isFound(f1)) {
@@ -824,7 +850,7 @@ function headTail(which: "head" | "tail"): CmdFn {
           }
           continue;
         }
-        const got = readPath(f1.abs, io);
+        const got = await readPath(f1.abs, io);
         if ("err" in got) {
           errOut(io, which, `cannot open ${q(name)} for reading: ${got.err}`);
           code = 1;
@@ -842,6 +868,36 @@ function headTail(which: "head" | "tail"): CmdFn {
     }
     return code;
   };
+}
+
+/** `head` of standard input, one chunk at a time; it stops reading at `n` lines or bytes. */
+async function headStream(
+  io: IO,
+  sh: Proc,
+  n: number,
+  bytes: boolean,
+): Promise<void> {
+  let left = n;
+  while (left > 0) {
+    if (bytes) {
+      const c = await io.in.readChunk(undefined, sh);
+      if (c === null) return;
+      const b = enc.encode(c);
+      if (b.length <= left) {
+        io.out.write(c);
+        left -= b.length;
+      } else {
+        io.out.write(dec.decode(b.slice(0, left)));
+        left = 0;
+      }
+    } else {
+      const l = await io.in.readLine(sh);
+      if (l === null) return;
+      io.out.write(l.line + (l.nl ? "\n" : ""));
+      left--;
+    }
+    await sh.drain();
+  }
 }
 
 function slice(
@@ -876,7 +932,46 @@ function slice(
 const head = headTail("head");
 const tail = headTail("tail");
 
-const wc: CmdFn = (argv, sh, io) => {
+/** The counts of standard input, read in chunks (B26). Only the columns asked for are worked out. */
+async function wcStream(
+  io: IO,
+  sh: Proc,
+  cols: string[],
+): Promise<Record<string, number>> {
+  const c = { l: 0, w: 0, c: 0, m: 0, L: 0 };
+  const want = (k: string) => cols.includes(k);
+  let inWord = false;
+  let cur = 0;
+  for (;;) {
+    const t = await io.in.readChunk(undefined, sh);
+    if (t === null) break;
+    if (want("l")) {
+      let at = -1;
+      while ((at = t.indexOf("\n", at + 1)) >= 0) c.l++;
+    }
+    if (want("w")) {
+      const m = t.match(/\S+/g);
+      c.w += m ? m.length : 0;
+      if (inWord && /^\S/.test(t)) c.w--;
+      inWord = /\S$/.test(t);
+    }
+    if (want("c")) c.c += byteLen(t);
+    if (want("m")) c.m += [...t].length;
+    if (want("L")) {
+      const parts = t.split("\n");
+      cur += [...parts[0]].length;
+      c.L = Math.max(c.L, cur);
+      for (let k = 1; k < parts.length; k++) {
+        cur = [...parts[k]].length;
+        c.L = Math.max(c.L, cur);
+      }
+    }
+    await sh.drain();
+  }
+  return c;
+}
+
+const wc: CmdFn = async (argv, sh, io) => {
   const r = opts(io, "wc", argv, "lwcmL", {
     lines: ["l", false],
     words: ["w", false],
@@ -900,8 +995,13 @@ const wc: CmdFn = (argv, sh, io) => {
   for (const name of names) {
     let text: string;
     if (name === "-") {
-      text = io.in.readAll();
+      // B26: `wc` counts standard input chunk by chunk.
       wide = true;
+      rows.push({
+        name: name === "-" && r.rest.length === 0 ? "" : name,
+        c: await wcStream(io, sh, cols),
+      });
+      continue;
     } else {
       const f1 = lookup(sh, name);
       if (!isFound(f1)) {
@@ -916,7 +1016,7 @@ const wc: CmdFn = (argv, sh, io) => {
         code = 1;
         continue;
       }
-      const got = readPath(f1.abs, io);
+      const got = await readPath(f1.abs, io);
       if ("err" in got) {
         errOut(io, "wc", `${name}: ${got.err}`);
         code = 1;
@@ -1092,7 +1192,7 @@ function cmpBy(a: string, b: string, fl: string): number {
   return fl.includes("r") ? -c : c;
 }
 
-const sort: CmdFn = (argv, sh, io) => {
+const sort: CmdFn = async (argv, sh, io) => {
   const r = opts(
     io,
     "sort",
@@ -1159,7 +1259,7 @@ const sort: CmdFn = (argv, sh, io) => {
         continue;
       }
     }
-    const t = readFileArg(
+    const t = await readFileArg(
       "sort",
       sh,
       io,
@@ -1222,7 +1322,7 @@ const sort: CmdFn = (argv, sh, io) => {
   return code;
 };
 
-const uniq: CmdFn = (argv, sh, io) => {
+const uniq: CmdFn = async (argv, sh, io) => {
   const r = opts(io, "uniq", argv, "cdDuiszf:s:w:", {
     count: ["c", false],
     repeated: ["d", false],
@@ -1256,8 +1356,6 @@ const uniq: CmdFn = (argv, sh, io) => {
     return 1;
   }
   const inName = r.rest[0] ?? "-";
-  const text = readFileArg("uniq", sh, io, inName);
-  if (text === null) return 1;
   const ci = r.has("i");
   const key = (l: string): string => {
     let s = l;
@@ -1266,6 +1364,34 @@ const uniq: CmdFn = (argv, sh, io) => {
     if (checkW !== null) s = s.slice(0, checkW);
     return ci ? s.toLowerCase() : s;
   };
+  const keepGroup = (n: number): boolean =>
+    r.has("d") && !r.has("u")
+      ? n > 1
+      : r.has("u") && !r.has("d")
+        ? n === 1
+        : true;
+  const show = ([l, n]: [string, number]): string =>
+    (r.has("c") ? padL(String(n), 7) + " " + l : l) + "\n";
+  if (inName === "-" && r.rest[1] === undefined) {
+    // B26: `uniq` reads standard input as a stream; a group goes out when the next one starts.
+    let cur: [string, number] | null = null;
+    await streamLines(io.in, sh, (lines) => {
+      let out = "";
+      for (const l of lines) {
+        if (cur && key(cur[0]) === key(l)) cur[1]++;
+        else {
+          if (cur && keepGroup(cur[1])) out += show(cur);
+          cur = [l, 1];
+        }
+      }
+      io.out.write(out);
+    });
+    const last = cur as [string, number] | null;
+    if (last && keepGroup(last[1])) io.out.write(show(last));
+    return 0;
+  }
+  const text = await readFileArg("uniq", sh, io, inName);
+  if (text === null) return 1;
   const groups: [string, number][] = [];
   for (const l of splitLines(text)) {
     const last = groups[groups.length - 1];
@@ -1392,10 +1518,12 @@ function posixToJs(p: string, ere: boolean): string {
 interface GrepSrc {
   name: string;
   text: string;
+  /** Standard input: read as a stream, in its place in the list (B26). */
+  stdin?: boolean;
 }
 
 function grepCmd(forced: "E" | "F" | null, label: string): CmdFn {
-  return (argv0, sh, io) => {
+  return async (argv0, sh, io) => {
     let color: boolean | null = null;
     const includes: string[] = [];
     const excludes: string[] = [];
@@ -1469,7 +1597,7 @@ function grepCmd(forced: "E" | "F" | null, label: string): CmdFn {
         patterns.push(...(o.val ?? "").split("\n"));
         havePat = true;
       } else if (o.name === "f") {
-        const t = readFileArg(label, sh, io, o.val ?? "");
+        const t = await readFileArg(label, sh, io, o.val ?? "");
         if (t === null) return 2;
         patterns.push(...splitLines(t));
         havePat = true;
@@ -1555,7 +1683,7 @@ function grepCmd(forced: "E" | "F" | null, label: string): CmdFn {
     };
     for (const name of names) {
       if (name === "-") {
-        srcs.push({ name: "(standard input)", text: io.in.readAll() });
+        srcs.push({ name: "(standard input)", text: "", stdin: true });
         continue;
       }
       const f1 = lookup(sh, name);
@@ -1571,7 +1699,7 @@ function grepCmd(forced: "E" | "F" | null, label: string): CmdFn {
           code = 2;
         }
       } else if (f1.node.t === "f") {
-        const got = readPath(f1.abs, io);
+        const got = await readPath(f1.abs, io);
         if ("err" in got) {
           if (!silent) errOut(io, label, `${name}: ${got.err}`);
           code = 2;
@@ -1606,7 +1734,141 @@ function grepCmd(forced: "E" | "F" | null, label: string): CmdFn {
     const paint = io.out.tty && sh.promptLevel() && color !== false;
     let matched = false;
     let printedGroup = false;
+    /**
+     * B26: one source that is standard input. It is read one chunk at a time,
+     * with the context lines (-A, -B, -C) kept in a small window, so a pipe
+     * that never ends still gives output and `-m` stops the read. Gives the
+     * number of matching lines.
+     */
+    const streamSource = async (src: GrepSrc): Promise<number> => {
+      const useCtx = before > 0 || after > 0;
+      let lineNo = 0;
+      let count = 0;
+      let prev = -2;
+      let afterLeft = 0;
+      const ring: { i: number; l: string }[] = [];
+      let text = "";
+      let html = "";
+      const emit = (i: number, l: string, isHit: boolean): void => {
+        if (
+          (useCtx && prev >= 0 && i !== prev + 1) ||
+          (useCtx && prev === -2 && printedGroup)
+        ) {
+          text += "--\n";
+          html += "--\n";
+        }
+        prev = i;
+        const sep = isHit ? ":" : "-";
+        const pre =
+          (withName ? src.name + sep : "") + (numbers ? i + 1 + sep : "");
+        if (onlyMatching) {
+          if (!isHit || invert) return;
+          re.lastIndex = 0;
+          let m: RegExpExecArray | null;
+          while ((m = re.exec(l)) !== null) {
+            if (m[0] === "") {
+              re.lastIndex++;
+              continue;
+            }
+            text += pre + m[0] + "\n";
+            html +=
+              esc(pre) +
+              (paint ? `<span class="hl">${esc(m[0])}</span>` : esc(m[0])) +
+              "\n";
+          }
+          return;
+        }
+        text += pre + l + "\n";
+        let body = esc(l);
+        if (paint && isHit && !invert) {
+          body = "";
+          let last = 0;
+          re.lastIndex = 0;
+          let m: RegExpExecArray | null;
+          while ((m = re.exec(l)) !== null) {
+            if (m[0] === "") {
+              re.lastIndex++;
+              continue;
+            }
+            body +=
+              esc(l.slice(last, m.index)) +
+              `<span class="hl">${esc(m[0])}</span>`;
+            last = m.index + m[0].length;
+          }
+          body += esc(l.slice(last));
+        }
+        html += esc(pre) + body + "\n";
+      };
+      const flush = (): void => {
+        if (text) {
+          printedGroup = true;
+          io.out.write(text, paint ? html : undefined);
+        }
+        text = "";
+        html = "";
+      };
+      if (maxCount > 0)
+        await streamLines(io.in, sh, (lines) => {
+          let stop = false;
+          for (const l of lines) {
+            const i = lineNo++;
+            re.lastIndex = 0;
+            const isHit = re.test(l) !== invert;
+            // After the last wanted match only its trailing context is left.
+            if (count >= maxCount) {
+              if (afterLeft > 0) {
+                afterLeft--;
+                emit(i, l, false);
+                if (afterLeft === 0) {
+                  stop = true;
+                  break;
+                }
+                continue;
+              }
+              stop = true;
+              break;
+            }
+            if (!isHit) {
+              if (afterLeft > 0) {
+                afterLeft--;
+                emit(i, l, false);
+              } else if (before > 0) {
+                ring.push({ i, l });
+                if (ring.length > before) ring.shift();
+              }
+              continue;
+            }
+            count++;
+            matched = true;
+            if (quiet || listMatch || listNone) {
+              stop = true;
+              break;
+            }
+            if (!onlyCount) {
+              for (const b of ring.splice(0)) emit(b.i, b.l, false);
+              emit(i, l, true);
+              afterLeft = after;
+            }
+            if (count >= maxCount && afterLeft === 0) {
+              stop = true;
+              break;
+            }
+          }
+          flush();
+          return stop;
+        });
+      return count;
+    };
     for (const src of srcs) {
+      if (src.stdin) {
+        const n = await streamSource(src);
+        if (quiet && matched) return 0;
+        if (listMatch || listNone) {
+          if (n > 0 === listMatch) io.out.write(src.name + "\n");
+        } else if (onlyCount)
+          io.out.write((withName ? src.name + ":" : "") + n + "\n");
+        continue;
+      }
       const lines = splitLines(src.text);
       const hit: boolean[] = lines.map((l) => {
         re.lastIndex = 0;
@@ -1831,7 +2093,7 @@ const touch: CmdFn = (argv, sh, io) => {
     io.err.write(`touch: missing file operand\n${tryHelp("touch")}`);
     return 1;
   }
-  const now = Date.now();
+  const now = clockNow();
   let when = now;
   const dv = r.val("d");
   const tv = r.val("t");
@@ -2570,7 +2832,7 @@ const file: CmdFn = (argv, sh, io) => {
   return 0;
 };
 
-const od: CmdFn = (argv, sh, io) => {
+const od: CmdFn = async (argv, sh, io) => {
   const r = opts(io, "od", argv, "A:t:N:cbxdoj:v");
   if (typeof r === "number") return r;
   let type = r.has("c")
@@ -2588,7 +2850,7 @@ const od: CmdFn = (argv, sh, io) => {
   const addr = r.val("A") ?? "o";
   let text = "";
   for (const name of r.rest.length ? r.rest : ["-"]) {
-    const t = readFileArg("od", sh, io, name);
+    const t = await readFileArg("od", sh, io, name);
     if (t === null) return 1;
     text += t;
   }
@@ -2667,7 +2929,7 @@ function visibleEnv(ctx: Context): [string, string][] {
   return pairs;
 }
 
-const env: CmdFn = (argv, sh, io) => {
+const env: CmdFn = async (argv, sh, io) => {
   let i = 1;
   let clean = false;
   const unset: string[] = [];
@@ -2729,16 +2991,11 @@ const env: CmdFn = (argv, sh, io) => {
   });
   c.io = io;
   if (!rest.length) {
-    sh.ctx = c;
-    try {
-      io.out.write(
-        visibleEnv(c)
-          .map(([k, v]) => `${k}=${v}\n`)
-          .join(""),
-      );
-    } finally {
-      sh.ctx = saved;
-    }
+    io.out.write(
+      visibleEnv(c)
+        .map(([k, v]) => `${k}=${v}\n`)
+        .join(""),
+    );
     return 0;
   }
   const name = rest[0];
@@ -2749,12 +3006,13 @@ const env: CmdFn = (argv, sh, io) => {
     errOut(io, "env", `${qc(name)}: No such file or directory`);
     return 127;
   }
-  sh.ctx = c;
-  try {
-    return fn ? fn(rest, sh, io) : sh.runCommand(rest, io, { noFunc: true });
-  } finally {
-    sh.ctx = saved;
-  }
+  // The command runs in a child process with the changed environment (B2).
+  const child = sh.spawn(c);
+  return sh.within(child, async () =>
+    fn
+      ? await fn(rest, child, io)
+      : await child.runCommand(rest, io, { noFunc: true }),
+  );
 };
 
 const printenv: CmdFn = (argv, sh, io) => {
@@ -2781,24 +3039,37 @@ const dircolors: CmdFn = (argv, _sh, io) => {
   return 0;
 };
 
-/** `yes` writes until a limit stops it: there is no SIGPIPE in 2a (D20, D5). */
-const yes: CmdFn = (argv, _sh, io) => {
+/**
+ * `yes` writes until a signal or a limit stops it (B8). It writes in blocks
+ * and gives the browser a turn between them (B7), so Ctrl-C reaches it.
+ */
+const yes: CmdFn = async (argv, sh, io) => {
   const text = (argv.length > 1 ? argv.slice(1).join(" ") : "y") + "\n";
-  for (;;) io.out.write(text);
+  const block = text.repeat(Math.max(1, Math.floor(1024 / text.length)));
+  for (;;) {
+    io.out.write(block);
+    await sh.pause();
+  }
 };
 
-const sleep: CmdFn = (argv, sh, io) => {
-  // Run 2b makes `sleep` wait; in 2a it checks its input and returns.
+const SLEEP_UNIT: Record<string, number> = { s: 1, m: 60, h: 3600, d: 86400 };
+
+/** `sleep` waits on the engine clock (B5); a signal ends the wait (B6). */
+const sleep: CmdFn = async (argv, sh, io) => {
   if (argv.length < 2) return missingOperand(io, "sleep");
+  let seconds = 0;
   for (const a of argv.slice(1)) {
-    if (!/^(\d+\.?\d*|\.\d+)[smhd]?$/.test(a)) {
+    const m = /^(\d+\.?\d*|\.\d+)([smhd]?)$/.exec(a);
+    if (!m) {
       usageError(io, "sleep", `invalid time interval ${qc(a)}`);
       return 1;
     }
+    seconds += parseFloat(m[1]) * SLEEP_UNIT[m[2] || "s"];
   }
-  // Nothing runs at the same time in 2a, so a `>( )` consumer runs here.
-  sh.cleanProcs();
-  return 0;
+  // A `>( )` consumer of this input runs while it waits.
+  await sh.cleanProcs();
+  const sig = await sh.waitTime(seconds * 1000);
+  return sig === null ? 0 : 128 + (SIGNALS[sig] ?? 0);
 };
 
 /** Names that exist in /usr/bin on Ubuntu but are builtins here. */
@@ -2878,8 +3149,9 @@ const hint: CmdFn = (_argv, _sh, io) => {
   );
 };
 
-const clear: CmdFn = () => {
-  screen.cleared = true;
+const clear: CmdFn = (_argv, sh) => {
+  // B15: the terminal clears when it gets the event.
+  sh.out.clear();
   return 0;
 };
 
@@ -2937,9 +3209,11 @@ const hostname: CmdFn = (_a, _s, io) => line(io, HOST);
 const id: CmdFn = (_a, _s, io) =>
   line(io, "uid=1000(cadet) gid=1000(cadet) groups=1000(cadet)");
 
-const ps: CmdFn = (argv, _sh, io) => {
+const ps: CmdFn = (argv, sh, io) => {
   const args = argv.slice(1);
   const full = args.some((a) => /^(aux|-e|-ef|-aux|-A|ax)$/.test(a));
+  // B10: the processes of the jobs come after the `S.procs` rows, in PID order.
+  const live = sh.interp.liveProcs();
   if (!full)
     return line(
       io,
@@ -2952,7 +3226,8 @@ const ps: CmdFn = (argv, _sh, io) => {
               "pts/0",
               p.cpu > 50 ? "01:12:07" : "00:00:00",
               p.cmd.split(" ")[0].replace(/^-/, ""),
-            ]),
+            ])
+            .concat(live.map((p) => [p.pid, "pts/0", "00:00:00", p.name])),
         ),
       ),
     );
@@ -2962,27 +3237,30 @@ const ps: CmdFn = (argv, _sh, io) => {
       [
         ["USER", "PID", "%CPU", "%MEM", "COMMAND"] as (string | number)[],
       ].concat(
-        S.procs.map((p) => [
-          p.user,
-          p.pid,
-          p.cpu.toFixed(1),
-          p.mem.toFixed(1),
-          p.cmd,
-        ]),
+        S.procs
+          .map((p) => [
+            p.user,
+            p.pid,
+            p.cpu.toFixed(1),
+            p.mem.toFixed(1),
+            p.cmd,
+          ])
+          .concat(live.map((p) => ["cadet", p.pid, "0.0", "0.0", p.cmdline])),
       ),
     ),
   );
 };
 
-const clockText = (): string => new Date().toTimeString().slice(0, 8);
+const clockText = (): string => clockDate().toTimeString().slice(0, 8);
 
-const top: CmdFn = (_argv, _sh, io) => {
+const top: CmdFn = (_argv, sh, io) => {
   const ps2 = S.procs.slice().sort((a, b) => b.cpu - a.cpu);
+  const live = sh.interp.liveProcs();
   const load = (ps2.reduce((s, p) => s + p.cpu, 0) / 100).toFixed(2);
   return line(
     io,
     `top - ${clockText()} up 3 days,  2:14,  1 user,  load average: ${load}, ${load}, ${load}
-Tasks: ${ps2.length} total,   ${ps2.filter((p) => p.cpu > 1).length} running
+Tasks: ${ps2.length + live.length} total,   ${ps2.filter((p) => p.cpu > 1).length} running
 MiB Mem :   3936.0 total,   1412.4 free,   1201.7 used
 
 ` +
@@ -2990,13 +3268,15 @@ MiB Mem :   3936.0 total,   1412.4 free,   1201.7 used
         [
           ["PID", "USER", "%CPU", "%MEM", "COMMAND"] as (string | number)[],
         ].concat(
-          ps2.map((p) => [
-            p.pid,
-            p.user,
-            p.cpu.toFixed(1),
-            p.mem.toFixed(1),
-            p.cmd,
-          ]),
+          ps2
+            .map((p) => [
+              p.pid,
+              p.user,
+              p.cpu.toFixed(1),
+              p.mem.toFixed(1),
+              p.cmd,
+            ])
+            .concat(live.map((p) => [p.pid, "cadet", "0.0", "0.0", p.cmdline])),
         ),
       ) +
       `
@@ -3005,52 +3285,24 @@ MiB Mem :   3936.0 total,   1412.4 free,   1201.7 used
   );
 };
 
-const kill: CmdFn = (argv, _sh, io) => {
-  const args = argv.slice(1);
-  let sig = "TERM";
-  const pids: string[] = [];
-  for (let i = 0; i < args.length; i++) {
-    const a = args[i];
-    if (a === "-s") sig = (args[++i] || "").replace(/^SIG/, "");
-    else if (a === "-l")
-      return line(
-        io,
-        " 1) SIGHUP   2) SIGINT   9) SIGKILL  15) SIGTERM  19) SIGSTOP",
-      );
-    else if (/^-\w+$/.test(a)) {
-      const s = a.slice(1).replace(/^SIG/, "");
-      sig = s === "9" ? "KILL" : s === "15" ? "TERM" : s;
-    } else pids.push(a);
-  }
-  if (!pids.length) return fail(io, "kill: usage: kill [-9] PID");
-  const errs: string[] = [];
-  for (const ps2 of pids) {
-    const pid = +ps2;
-    const p = S.procs.find((x) => x.pid === pid);
-    if (!p) {
-      errs.push(`kill: (${ps2}) - No such process`);
-      continue;
-    }
-    if (p.user !== "cadet") {
-      errs.push(`kill: (${ps2}) - Operation not permitted`);
-      continue;
-    }
-    if (p.stubborn && sig !== "KILL") continue;
-    S.procs = S.procs.filter((x) => x !== p);
-  }
-  return errs.length ? fail(io, errs.join("\n")) : 0;
-};
-
-const pkill: CmdFn = (argv, _sh, io) => {
+const pkill: CmdFn = (argv, sh, io) => {
   const args = argv.slice(1);
   const pos = args.filter((a) => !a.startsWith("-"));
   const nm = pos[0];
   if (!nm) return fail(io, "pkill: no process name given");
   const sig9 = args.includes("-9") || args.includes("-KILL");
+  // B10: the processes of the jobs, by name; the signal is TERM unless one is named.
+  const named = args.find((a) => /^-[A-Za-z0-9]+$/.test(a));
+  const sig = (named && signalName(named.slice(1))) || "TERM";
+  const liveHit = sh.interp.liveProcs().filter((p) => p.name.includes(nm));
+  for (const p of liveHit) {
+    const proc = p.job.live().find((x) => x.pid === p.pid);
+    signalJob(sh, p.job, sig, proc === p.job.procs[0] ? undefined : proc);
+  }
   const hit = S.procs.filter((p) =>
     p.cmd.split(" ")[0].replace(/^-/, "").includes(nm),
   );
-  if (!hit.length) return 1;
+  if (!hit.length) return liveHit.length ? 0 : 1;
   for (const p of hit) {
     if (p.user !== "cadet")
       return fail(
@@ -3082,7 +3334,7 @@ const uptime: CmdFn = (_a, _s, io) => {
 const bash: CmdFn = (argv, sh, io) => BUILTINS.bash(sh, argv, io);
 
 export function logStamp(): string {
-  const t = new Date();
+  const t = clockDate();
   const p = (n: number) => String(n).padStart(2, "0");
   return `${p(t.getDate())}/${MONTHS[t.getMonth()]}/${t.getFullYear()}:${p(t.getHours())}:${p(t.getMinutes())}:${p(t.getSeconds())} +0000`;
 }
@@ -3181,7 +3433,7 @@ export const CMDS: Record<string, CmdFn> = {
   clear,
   ps,
   top,
-  kill,
+  kill: (argv, sh, io) => BUILTINS.kill(sh, argv, io),
   pkill,
   killall: pkill,
   free,

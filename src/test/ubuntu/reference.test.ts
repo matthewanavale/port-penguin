@@ -4,20 +4,29 @@
 // through the one shared normalizer.
 //
 // Engine contract used here (src/engine/index.ts), new in this run:
-//   createEngine({ storage })           the width is 80 columns (D23)
+//   createEngine({ storage, clock })    the width is 80 columns (D23)
 //   engine.prompt(): Run[]              "> " while input is incomplete (AC1)
 //   engine.isComplete(text): boolean
 //   engine.cancelInput(): void          Ctrl-C at "> " (D6 of the Scope list)
-//   engine.execute(text).chunks         ordered { stream, text } (D24); the
+//   (await engine.execute(text)).chunks ordered { stream, text } (D24); the
 //                                       learner hints (D12) are not in them
 //   engine.state.lastCode               the exit code after the input
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { setClock } from "../../engine/clock";
 import { createEngine, SAVE_KEY } from "../../engine/index";
 import type { Engine } from "../../engine/index";
 import { fresh } from "../../engine/state";
 import type { DirNode, FileNode } from "../../engine/state";
-import { makeFakeDate, seededRandom, SEED, START_MS } from "../determinism";
-import { CASES, FEATURES, SCRIPT_PATH } from "./cases";
+import {
+  drive,
+  makeFakeClock,
+  seededRandom,
+  SEED,
+  START_MS,
+} from "../determinism";
+import type { FakeEngineClock } from "../determinism";
+import { openShell, restore } from "../engineHarness";
+import { CASES, FEATURES, SCRIPT_PATH, promptStep } from "./cases";
 import type { Case, PromptCase, ScriptCase } from "./cases";
 import { HOME_FILES } from "./home";
 import { normalize } from "./normalize";
@@ -62,21 +71,21 @@ function referenceSave(scriptText?: string): string {
   return JSON.stringify(s);
 }
 
-function open(scriptText?: string): Engine {
-  const clock = makeFakeDate(START_MS);
-  vi.useFakeTimers({ toFake: ["Date"], now: clock.now() });
+async function open(scriptText?: string): Promise<[Engine, FakeEngineClock]> {
+  const clock = makeFakeClock(START_MS);
   vi.spyOn(Math, "random").mockImplementation(seededRandom(SEED));
   const store = new Map<string, string>([
     [SAVE_KEY, referenceSave(scriptText)],
   ]);
   const engine = createEngine({
+    clock,
     storage: {
       getItem: (k: string) => store.get(k) ?? null,
       setItem: (k: string, v: string) => void store.set(k, v),
     },
   });
-  engine.start();
-  return engine;
+  await engine.start();
+  return [engine, clock];
 }
 
 const promptText = (e: Engine): string =>
@@ -86,8 +95,8 @@ const promptText = (e: Engine): string =>
     .join("");
 
 /** The simulator side of a prompt case, in the shape of the capture (D8). */
-function simulatePrompt(c: PromptCase): string {
-  const e = open();
+async function simulatePrompt(c: PromptCase): Promise<string> {
+  const [e, clock] = await open();
   let t = promptText(e);
   let pending: string[] = [];
   for (const input of c.inputs) {
@@ -105,18 +114,128 @@ function simulatePrompt(c: PromptCase): string {
       continue;
     }
     pending = [];
-    t += e
-      .execute(text)
-      .chunks.map((k) => k.text)
+    t += (await drive(e.execute(text), clock)).chunks
+      .map((k) => k.text)
       .join("");
     t += promptText(e);
   }
   return t;
 }
 
-function simulateScript(c: ScriptCase) {
-  const e = open(c.lines.join("\n") + "\n");
-  const r = e.execute(`bash ${SCRIPT_PATH}`);
+/**
+ * The simulator side of a prompt case that types or waits (B20). A line step
+ * starts an input. A command that still runs when the next line step comes ends
+ * first, on the fake clock, as the capture waits for the prompt. `@type` and
+ * `@raw` go to the tty, `@key` is a signal or Ctrl-D, `@wait` moves the clock.
+ */
+async function simulateAsyncPrompt(c: PromptCase): Promise<string> {
+  const sh = await openShell({ saved: referenceSave() });
+  // The capture pty has no width, so a `select` menu is one item a row.
+  sh.engine.setColumns(1);
+  const prompt = (): string =>
+    sh.engine
+      .prompt()
+      .map((r) => r.text)
+      .join("");
+  const noticeText = (): string =>
+    sh.engine
+      .notices()
+      .filter((n) => n.text)
+      .map((n) => n.text + "\n")
+      .join("");
+  let t = prompt();
+  let pending: string[] = [];
+  let running: ReturnType<typeof sh.start> | null = null;
+  let seenOut = 0;
+  let seenEcho = 0;
+  /** The text of the running input, where its output starts in `t`, and the depth of nested shells. */
+  let lastInput = "";
+  let mark = 0;
+  let depth = 0;
+  let exited = false;
+  /**
+   * Adds what the running input wrote and what the tty echoed since the last
+   * call. A key press echoes before the command reacts, so the echo goes first.
+   */
+  const flow = (): void => {
+    const echo = sh.echoed();
+    t += echo.slice(seenEcho);
+    seenEcho = echo.length;
+    if (!running) return;
+    const out = sh.sofar();
+    t += out.slice(seenOut);
+    seenOut = out.length;
+  };
+  /** Ends the running input: moves the clock until it is done. */
+  const finish = async (): Promise<void> => {
+    if (!running) return;
+    for (let i = 0; i < 400 && !running.done(); i++) await sh.advance(50);
+    if (!running.done()) throw new Error(`${c.id}: the command does not end`);
+    flow();
+    const r = await running.result;
+    // `sofar` ends with the input; the rest of the foreground text is in the result.
+    t += r.both.slice(seenOut);
+    running = null;
+    // The game keeps its prompt after the last `exit`; the capture ends there.
+    const word = lastInput.trim();
+    if (word === "bash" || word === "sh") depth++;
+    else if (/^exit(\s|$)/.test(word)) {
+      if (depth > 0) depth--;
+      else if (!t.slice(mark).includes("There are stopped jobs."))
+        exited = true;
+    }
+    if (!exited) t += noticeText() + prompt();
+  };
+  for (const raw of c.inputs) {
+    const step = promptStep(raw);
+    if (step.kind === "line" || step.kind === "ctrl-c-at-prompt") {
+      await finish();
+      if (step.kind === "ctrl-c-at-prompt") {
+        sh.engine.cancelInput();
+        pending = [];
+        t += "^C\n" + prompt();
+        continue;
+      }
+      t += step.text + "\n";
+      pending.push(step.text);
+      const text = pending.join("\n");
+      if (!sh.engine.isComplete(text)) {
+        t += prompt();
+        continue;
+      }
+      pending = [];
+      seenEcho = sh.echoed().length;
+      seenOut = 0;
+      lastInput = text;
+      mark = t.length;
+      running = sh.start(text);
+      await sh.advance(0);
+      if (running.done()) await finish();
+      else flow();
+    } else if (step.kind === "type" || step.kind === "raw") {
+      flow();
+      await sh.keys(step.kind === "type" ? step.text + "\n" : step.text);
+      flow();
+    } else if (step.kind === "key") {
+      flow();
+      await sh.keys(step.byte);
+      flow();
+      if (running?.done()) await finish();
+    } else {
+      flow();
+      await sh.advance(step.ms);
+      flow();
+      if (running?.done()) await finish();
+    }
+  }
+  await finish();
+  restore();
+  return t;
+}
+
+async function simulateScript(c: ScriptCase) {
+  const [e, clock] = await open(c.lines.join("\n") + "\n");
+  const r = await drive(e.execute(`bash ${SCRIPT_PATH} < /dev/null`), clock);
   const part = (stream: "stdout" | "stderr") =>
     r.chunks
       .filter((k) => k.stream === stream)
@@ -132,6 +251,7 @@ function simulateScript(c: ScriptCase) {
 afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
+  setClock();
 });
 
 describe("reference case list (AC2)", () => {
@@ -203,16 +323,20 @@ describe("shared normalizer (AC2)", () => {
 
 describe("simulator against Ubuntu 24.04 (AC2)", () => {
   for (const c of CASES as Case[]) {
-    it(`${c.id} (${c.feature})`, () => {
+    it(`${c.id} (${c.feature})`, async () => {
       const fx = fixtures.get(c.id);
       expect(fx, `no fixture for ${c.id}`).toBeDefined();
       if (!fx) return;
       if (c.kind === "prompt") {
-        expect(normalize(simulatePrompt(c))).toBe(
-          normalize(fx.transcript as string),
-        );
+        const usesSteps =
+          c.group === "async" || c.inputs.some((i) => i.startsWith("@"));
+        expect(
+          normalize(
+            await (usesSteps ? simulateAsyncPrompt(c) : simulatePrompt(c)),
+          ),
+        ).toBe(normalize(fx.transcript as string));
       } else {
-        const got = simulateScript(c);
+        const got = await simulateScript(c);
         expect({
           stdout: normalize(got.stdout),
           stderr: normalize(got.stderr),
