@@ -14,12 +14,14 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createEngine } from "../engine/index";
+import { createEngine, SAVE_KEY } from "../engine/index";
+import { makeFakeClock, START_MS } from "../test/determinism";
 import type { Engine } from "../engine/index";
 import type { GameTerminal } from "./terminal";
 import {
   appendTyped,
   bindExtraKeys,
+  bindStartKeys,
   createTerminal,
   cursorRow,
   drawInput,
@@ -647,6 +649,9 @@ describe("keyboard input in the terminal (B4, B16, B17)", () => {
     x.written.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
   const live = (c: HTMLElement) =>
     c.querySelector('[aria-live="polite"]') as HTMLElement;
+  /** The text of the newest node of the live region (B17). */
+  const lastSaid = (c: HTMLElement) =>
+    live(c).lastElementChild?.textContent ?? "";
 
   it("lets read v take typed keys, with echo", async () => {
     const { x, engine } = await setup();
@@ -728,10 +733,95 @@ describe("keyboard input in the terminal (B4, B16, B17)", () => {
     const { x, container } = await setup();
     x.dataHandler?.("cat\r");
     await flush();
-    expect(live(container).textContent).toBe(
-      "cat is waiting for keyboard input.",
-    );
+    expect(lastSaid(container)).toBe("cat is waiting for keyboard input.");
     x.dataHandler?.("\x04");
+    await flush();
+    await flush();
+  });
+
+  it("creates the live region with aria-atomic false and no other change after (B17)", async () => {
+    const { x, container } = await setup();
+    const region = live(container);
+    expect(region.getAttribute("role")).toBe("status");
+    expect(region.getAttribute("aria-live")).toBe("polite");
+    expect(region.getAttribute("aria-atomic")).toBe("false");
+    x.dataHandler?.("cat\r");
+    await flush();
+    x.dataHandler?.("\x04");
+    await flush();
+    await flush();
+    expect(region.getAttribute("role")).toBe("status");
+    expect(region.getAttribute("aria-live")).toBe("polite");
+    expect(region.getAttribute("aria-atomic")).toBe("false");
+  });
+
+  it("adds a new node at each keyboard wait and keeps at most 2 (AC15, B17)", async () => {
+    const { x, container } = await setup();
+    x.dataHandler?.("read a; read b\r");
+    await flush();
+    const region = live(container);
+    expect(region.childElementCount).toBe(1);
+    x.dataHandler?.("1\r");
+    await flush();
+    // The same text again, for the second `read`: a new node.
+    expect(region.childElementCount).toBe(2);
+    expect([...region.children].map((c) => c.textContent)).toEqual([
+      "read is waiting for keyboard input.",
+      "read is waiting for keyboard input.",
+    ]);
+    x.dataHandler?.("2\r");
+    await flush();
+    await flush();
+    x.dataHandler?.("read c\r");
+    await flush();
+    expect(region.childElementCount).toBeLessThanOrEqual(2);
+    x.dataHandler?.("\x04");
+    await flush();
+    await flush();
+  });
+
+  it("hints for character mode in its own flag (AC15, B16)", async () => {
+    const { x } = await setup();
+    const one =
+      "port-penguin: read is reading the keyboard. Press a key; Ctrl-C stops read.";
+    const line =
+      "port-penguin: read is reading the keyboard. Type input and press Enter; Ctrl-D ends the input, Ctrl-C stops read.";
+    x.dataHandler?.("read -n 1 k\r");
+    await flush();
+    expect(plain(x)).toContain(one);
+    expect(plain(x)).not.toContain(line);
+    x.dataHandler?.("a");
+    await flush();
+    await flush();
+    // The line-mode flag is separate: a line read still shows its hint.
+    x.dataHandler?.("read v\r");
+    await flush();
+    expect(plain(x)).toContain(line);
+    x.dataHandler?.("\x04");
+    await flush();
+    await flush();
+    // Each hint only once.
+    x.dataHandler?.("read -n 1 k\r");
+    await flush();
+    x.dataHandler?.("a");
+    await flush();
+    await flush();
+    expect(plain(x).split(one).length - 1).toBe(1);
+  });
+
+  it("says how many keys for read -n 3 and shows nothing for read -n 0 (AC15, B16)", async () => {
+    const { x, engine } = await setup();
+    x.dataHandler?.("read -n 0 z; echo zero\r");
+    await flush();
+    await flush();
+    expect(engine.busy()).toBe(false);
+    expect(plain(x)).not.toContain("is reading the keyboard");
+    x.dataHandler?.("read -n 3 k\r");
+    await flush();
+    expect(plain(x)).toContain(
+      "port-penguin: read is reading the keyboard. Press 3 keys; Ctrl-C stops read.",
+    );
+    x.dataHandler?.("abc");
     await flush();
     await flush();
   });
@@ -778,8 +868,11 @@ describe("the control keys of the extra-keys bar (B28, AC13)", () => {
     const keys = /<div class="keys"[\s\S]*?<\/div>/.exec(html)?.[0] ?? "";
     const first = [...keys.matchAll(/data-k="([^"]+)"/g)].map((m) => m[1]);
     expect(first.slice(0, 2)).toEqual(["ctrl-c", "ctrl-d"]);
-    expect(keys).toContain('aria-label="Control C: stop the command"');
-    expect(keys).toContain('aria-label="Control D: end of input"');
+    expect(keys).toContain('aria-label="^C, Control C: stop the command"');
+    expect(keys).toContain('aria-label="^D, Control D: end of input"');
+    // Label in Name (WCAG 2.5.3): the accessible name starts with the visible text.
+    expect(keys).toContain('aria-label="^C, ');
+    expect(keys).toContain('aria-label="^D, ');
   });
 
   function wire(t: GameTerminal) {
@@ -841,12 +934,99 @@ describe("the control keys of the extra-keys bar (B28, AC13)", () => {
   });
 });
 
+describe("the bar while start() runs ~/.bashrc (B28, AC13, A1)", () => {
+  /** An engine whose `.bashrc` runs `sleep 100`, on a fake clock. */
+  async function rcEngine() {
+    const m = new Map<string, string>();
+    const storage = {
+      getItem: (k: string) => m.get(k) ?? null,
+      setItem: (k: string, v: string) => void m.set(k, v),
+    };
+    const first = createEngine({ clock: makeFakeClock(START_MS), storage });
+    await first.start();
+    await first.execute("printf 'sleep 100\n' > ~/.bashrc");
+    expect(m.get(SAVE_KEY)).toBeDefined();
+    return createEngine({ clock: makeFakeClock(START_MS), storage });
+  }
+
+  function bar() {
+    document.body.innerHTML = `<button id="after" type="button">After</button><div id="keys"><button type="button" data-k="ctrl-c">^C</button><button type="button" data-k="ctrl-d">^D</button><button type="button" data-k="tab">Tab</button></div>`;
+    const el = document.getElementById("keys") as HTMLElement;
+    const press = (k: string, type: "pointerdown" | "click") => {
+      const ev =
+        type === "click"
+          ? new MouseEvent("click", { bubbles: true, detail: 0 })
+          : new Event("pointerdown", { bubbles: true, cancelable: true });
+      el.querySelector(`[data-k="${k}"]`)?.dispatchEvent(ev);
+      return ev;
+    };
+    return { el, press };
+  }
+
+  it("^C stops .bashrc with the D19 note; ^D and the other keys do nothing; focus stays", async () => {
+    const engine = await rcEngine();
+    const { el, press } = bar();
+    const after = document.getElementById("after") as HTMLButtonElement;
+    after.focus();
+    const off = bindStartKeys(el, engine);
+    let lines: string[] | null = null;
+    const started = engine.start().then((out) => {
+      lines = out.map((l) => l.runs.map((r) => r.text).join(""));
+    });
+    await flush();
+    expect(engine.busy()).toBe(true);
+    press("ctrl-d", "click");
+    press("tab", "click");
+    const down = press("ctrl-d", "pointerdown");
+    expect(down.defaultPrevented).toBe(true);
+    await flush();
+    expect(engine.busy()).toBe(true);
+    expect(lines).toBeNull();
+    const c = press("ctrl-c", "pointerdown");
+    expect(c.defaultPrevented).toBe(true);
+    await started;
+    expect(engine.busy()).toBe(false);
+    expect(lines).toEqual([
+      "port-penguin: ~/.bashrc failed (interrupted); the shell started without it",
+    ]);
+    expect(document.activeElement).toBe(after);
+    off();
+  });
+
+  it("a keyboard press (click with detail 0) of ^C also stops it", async () => {
+    const engine = await rcEngine();
+    const { el, press } = bar();
+    bindStartKeys(el, engine);
+    const started = engine.start();
+    await flush();
+    press("ctrl-c", "click");
+    const out = await started;
+    expect(out.map((l) => l.runs.map((r) => r.text).join(""))[0]).toContain(
+      "interrupted",
+    );
+  });
+
+  it("does not act after the returned function runs", async () => {
+    const engine = await rcEngine();
+    const { el, press } = bar();
+    const signal = vi.spyOn(engine, "signal");
+    const off = bindStartKeys(el, engine);
+    off();
+    press("ctrl-c", "pointerdown");
+    press("ctrl-c", "click");
+    expect(signal).not.toHaveBeenCalled();
+  });
+});
+
 describe("background jobs in the terminal (B9, B13, B17)", () => {
   const plain = (x: Fake) =>
     // eslint-disable-next-line no-control-regex
     x.written.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
   const live = (c: HTMLElement) =>
     c.querySelector('[aria-live="polite"]') as HTMLElement;
+  /** The text of the newest node of the live region (B17). */
+  const lastSaid = (c: HTMLElement) =>
+    live(c).lastElementChild?.textContent ?? "";
   const later = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
   it("writes background output on new lines, then draws the prompt and the edited line again (B13)", async () => {
@@ -915,7 +1095,7 @@ describe("background jobs in the terminal (B9, B13, B17)", () => {
     x.dataHandler?.("\r");
     await flush();
     expect(plain(x)).toContain("[1]+  Done                    sleep 0.05");
-    expect(live(container).textContent).toBe("Job 1 done");
+    expect(lastSaid(container)).toBe("Job 1 done");
   });
 
   it("shows the Stopped line at once for Ctrl-Z and announces it (B9, B17)", async () => {
@@ -929,7 +1109,7 @@ describe("background jobs in the terminal (B9, B13, B17)", () => {
     expect(engine.busy()).toBe(false);
     expect(plain(x)).toContain("^Z");
     expect(plain(x)).toContain("[1]+  Stopped                 sleep 100");
-    expect(live(container).textContent).toBe("Job 1 stopped");
+    expect(lastSaid(container)).toBe("Job 1 stopped");
     expect(engine.state.lastCode).toBe(148);
     await engine.reset();
   });

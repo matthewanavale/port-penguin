@@ -7,7 +7,7 @@ import { createEngine, M, rankFor, sha256 } from "./engine/index";
 import type { Mission, OutputEvent, ReadRequest, State } from "./engine/index";
 import { htmlLine } from "./engine/output";
 import type { OutLine } from "./engine/output";
-import { bindExtraKeys, createTerminal } from "./term/terminal";
+import { bindExtraKeys, bindStartKeys, createTerminal } from "./term/terminal";
 import { createPanel } from "./ui/panel";
 
 declare global {
@@ -75,8 +75,14 @@ const stopRc = (e: KeyboardEvent): void => {
     engine.signal("INT");
 };
 document.addEventListener("keydown", stopRc);
+// The `^C` key of the extra-keys bar does the same (B28); the other keys wait.
+const unbindStart = bindStartKeys(
+  document.getElementById("keys") as HTMLElement,
+  engine,
+);
 first.push(...(await engine.start()));
 document.removeEventListener("keydown", stopRc);
+unbindStart();
 
 const panel = createPanel({
   engine,

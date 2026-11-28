@@ -317,17 +317,27 @@ export function createTerminal(opts: TerminalOptions): GameTerminal {
   /** True when the cursor is at the start of a row (a hint then needs no line break). */
   let atLineStart = true;
 
-  // B17: one visually hidden live region. Each text is said once per prompt.
+  // B17: one visually hidden live region. Each announcement adds a new child
+  // node (so a repeated text is said again); the region keeps the 2 newest.
+  // `aria-atomic="false"` is set once, here: the role makes the region atomic
+  // by default, and an atomic region reads every child again at each change.
   const live = document.createElement("div");
   live.className = "sr-only";
   live.setAttribute("aria-live", "polite");
   live.setAttribute("role", "status");
+  live.setAttribute("aria-atomic", "false");
   container.appendChild(live);
   let said = new Set<string>();
-  const announce = (text: string): void => {
-    if (said.has(text)) return;
-    said.add(text);
-    live.textContent = text;
+  /** `again`: the text is said at each call (a keyboard wait); else once per prompt. */
+  const announce = (text: string, again = false): void => {
+    if (!again) {
+      if (said.has(text)) return;
+      said.add(text);
+    }
+    const node = document.createElement("div");
+    node.textContent = text;
+    live.appendChild(node);
+    while (live.childElementCount > 2) live.firstElementChild?.remove();
   };
 
   /** B16 (b): once per page load. */
@@ -603,7 +613,7 @@ export function createTerminal(opts: TerminalOptions): GameTerminal {
         term.write((atLineStart ? "" : "\r\n") + dim(req.hint));
         atLineStart = true;
       }
-      announce(srWaiting(req.cmd ?? ""));
+      announce(srWaiting(req.cmd ?? ""), true);
       return tty.read(req);
     },
     print(lines) {
@@ -651,6 +661,39 @@ export function createTerminal(opts: TerminalOptions): GameTerminal {
     focus() {
       term.focus();
     },
+  };
+}
+
+/**
+ * B28 (A1): the bar during `start()`. `^C` sends SIGINT to the engine, which
+ * stops `~/.bashrc`; every other key does nothing. A press does not move
+ * focus. Gives the function that removes the binding.
+ */
+export function bindStartKeys(
+  bar: HTMLElement,
+  engine: Pick<Engine, "signal">,
+): () => void {
+  const keyOf = (e: Event) =>
+    (e.target as Element | null)?.closest<HTMLElement>("button[data-k]");
+  const press = (e: Event): void => {
+    const b = keyOf(e);
+    if (b?.dataset.k === "ctrl-c") engine.signal("INT");
+  };
+  const down = (e: Event): void => {
+    if (!keyOf(e)) return;
+    e.preventDefault();
+    press(e);
+  };
+  const click = (e: Event): void => {
+    // A pointer press was handled on pointerdown; a keyboard press is a click with detail 0.
+    if ((e as MouseEvent).detail !== 0) return;
+    press(e);
+  };
+  bar.addEventListener("pointerdown", down);
+  bar.addEventListener("click", click);
+  return () => {
+    bar.removeEventListener("pointerdown", down);
+    bar.removeEventListener("click", click);
   };
 }
 
