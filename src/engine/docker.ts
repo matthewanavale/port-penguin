@@ -2,12 +2,13 @@
 // output text and the order of Math.random calls must not change.
 import { clockNow, clockDate } from "./clock";
 import { HELLO, NGINX_HTML, PG_ERR } from "./content";
-import { compose } from "./compose";
+import { composeRes } from "./compose";
 import { ago, clone, E, pf, R, table } from "./helpers";
 import type { Res } from "./helpers";
 import { get } from "./paths";
 import { norm } from "./fs";
 import type { Fs } from "./fs";
+import type { CmdFn } from "./shell/io";
 import { HOME, hex, S } from "./state";
 import type { Container, Image, Mount, Network, Volume } from "./state";
 
@@ -530,7 +531,24 @@ function applyFormat(obj: unknown, fmt: string): string {
   return s;
 }
 
-export function docker(args: string[], fs: Fs, cwd: string): Res {
+const nl = (t: string): string => (t.endsWith("\n") ? t : t + "\n");
+
+/**
+ * C30: `docker` is a shell `CmdFn`. The body up to the first `await` is the
+ * run-1 code, so the `Math.random` calls keep their run-1 order (C27).
+ */
+export const docker: CmdFn = async (argv, sh, io) => {
+  const res = dockerRes(argv.slice(1), sh.ctx.fs, sh.ctx.cwd);
+  if (res.out)
+    io.out.write(
+      nl(res.out),
+      io.out.tty && res.html ? nl(res.html) : undefined,
+    );
+  if (res.err) io.err.write(nl(res.err));
+  return res.code;
+};
+
+function dockerRes(args: string[], fs: Fs, cwd: string): Res {
   const sub = args[0],
     a = args.slice(1);
   if (!sub || sub === "help" || sub === "--help")
@@ -559,14 +577,14 @@ Management commands:
     return R("Docker version 27.3.1, build ce12230");
   if (sub === "container") {
     if (a[0] === "ls" || a[0] === "list")
-      return docker(["ps"].concat(a.slice(1)), fs, cwd);
+      return dockerRes(["ps"].concat(a.slice(1)), fs, cwd);
     if (a[0] === "prune") return prune("container", a.slice(1));
-    return docker(a, fs, cwd);
+    return dockerRes(a, fs, cwd);
   }
   if (sub === "image") {
-    if (a[0] === "ls" || a[0] === "list") return docker(["images"], fs, cwd);
+    if (a[0] === "ls" || a[0] === "list") return dockerRes(["images"], fs, cwd);
     if (a[0] === "prune") return prune("image", a.slice(1));
-    return docker(a, fs, cwd);
+    return dockerRes(a, fs, cwd);
   }
   switch (sub) {
     case "pull":
@@ -902,7 +920,7 @@ Management commands:
     case "build":
       return dockerBuild(a, fs, cwd);
     case "compose":
-      return compose(a, fs, cwd);
+      return composeRes(a, fs, cwd);
     default:
       return E(
         `docker: '${sub}' is not a docker command.\nSee 'docker --help'`,
@@ -1274,7 +1292,7 @@ function dockerRun(a: string[], cwd: string): Res {
   };
 }
 
-export function buildImage(
+export function buildImageRes(
   fs: Fs,
   cwd: string,
   path: string,
@@ -1413,6 +1431,6 @@ function dockerBuild(a: string[], fs: Fs, cwd: string): Res {
     return E(
       'ERROR: "docker buildx build" requires exactly 1 argument.\n(Add a path at the end. Use . for this folder, like: docker build -t myapp .)',
     );
-  const r = buildImage(fs, cwd, path, tag);
+  const r = buildImageRes(fs, cwd, path, tag);
   return r.err !== undefined ? E(r.err) : R(r.out);
 }

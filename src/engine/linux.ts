@@ -10,7 +10,6 @@ import { NGINX_HTML, USR_BIN } from "./content";
 import { compose } from "./compose";
 import { docker, findImg } from "./docker";
 import { esc, nameHTML, table } from "./helpers";
-import type { Res } from "./helpers";
 import { MAN } from "./man";
 import { M } from "./missions";
 import { get } from "./paths";
@@ -3101,12 +3100,6 @@ Join commands with | (pipe), > or >> (write to a file),
 && (run the next one if this one worked) and ; (run the next one anyway).
 Wildcards like *.log work too.`;
 
-/** Prints a run-1 style result: `out` and `err` as lines, then the code. */
-function emit(res: Res, io: IO): number {
-  if (res.out) say(io, res.out, io.out.tty ? res.html : undefined);
-  if (res.err) say({ ...io, out: io.err } as IO, res.err);
-  return res.code;
-}
 const line = (io: IO, text: string): number => {
   say(io, text);
   return 0;
@@ -3367,11 +3360,9 @@ const curl: CmdFn = (argv, _sh, io) => {
   return fail(io, "curl: (52) Empty reply from server", 52);
 };
 
-/** Docker and compose keep their run-1 code; the shell's cwd reaches it (D13). */
-const dockerCmd: CmdFn = (argv, sh, io) =>
-  emit(docker(argv.slice(1), sh.ctx.fs, sh.ctx.cwd), io);
-const composeCmd: CmdFn = (argv, sh, io) =>
-  emit(compose(argv.slice(1), sh.ctx.fs, sh.ctx.cwd), io);
+/** Docker and compose are async `CmdFn`s (C30); they read the context themselves. */
+const dockerCmd: CmdFn = (argv, sh, io) => docker(argv, sh, io);
+const composeCmd: CmdFn = (argv, sh, io) => compose(argv, sh, io);
 
 /* ---------- the table ---------- */
 

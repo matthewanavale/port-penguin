@@ -2,7 +2,7 @@
 // index.html:1162-1242 at 5e96ce5.
 import { clockNow } from "./clock";
 import {
-  buildImage,
+  buildImageRes,
   cmdText,
   findImg,
   findNet,
@@ -18,6 +18,7 @@ import { ago, E, R, table } from "./helpers";
 import type { Res } from "./helpers";
 import { base, get } from "./paths";
 import type { Fs } from "./fs";
+import type { CmdFn } from "./shell/io";
 import { S } from "./state";
 import type { Container, Image, Mount } from "./state";
 
@@ -84,7 +85,21 @@ export function parseYaml(txt: string): Yaml {
 /** A YAML value read as a map. The legacy code read fields off any value. */
 const asMap = (v: Yaml | undefined): YamlMap => (v || {}) as YamlMap;
 
-export function compose(a: string[], fs: Fs, cwd: string): Res {
+const nl = (t: string): string => (t.endsWith("\n") ? t : t + "\n");
+
+/** C30: `compose` is a shell `CmdFn`; the run-1 code runs before the first `await`. */
+export const compose: CmdFn = async (argv, sh, io) => {
+  const res = composeRes(argv.slice(1), sh.ctx.fs, sh.ctx.cwd);
+  if (res.out)
+    io.out.write(
+      nl(res.out),
+      io.out.tty && res.html ? nl(res.html) : undefined,
+    );
+  if (res.err) io.err.write(nl(res.err));
+  return res.code;
+};
+
+export function composeRes(a: string[], fs: Fs, cwd: string): Res {
   let args = a.slice();
   let file: string | null = null;
   while (args[0] && args[0][0] === "-") {
@@ -175,7 +190,7 @@ export function compose(a: string[], fs: Fs, cwd: string): Res {
         const tag = `${proj}-${sname}`;
         img = findImg(tag);
         if (!img || rebuild) {
-          const b = buildImage(
+          const b = buildImageRes(
             fs,
             cwd,
             typeof s.build === "string" ? s.build : ".",

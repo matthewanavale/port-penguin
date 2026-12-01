@@ -70,6 +70,51 @@ export interface Image {
   files?: string[];
   filesText?: Record<string, string>;
   logs?: string[];
+  /** C3, C12: the layers of the image (data for `docker history`). */
+  layers?: Layer[];
+  /** C3: the frozen template this image starts from; never saved (C24). */
+  template?: ImageTemplate;
+}
+
+/** C4, C12: one image layer, or the writable layer of a container. */
+export interface Layer {
+  /** The `docker history` line of the layer. */
+  createdBy?: string;
+  /** Size in bytes. */
+  size?: number;
+  /** File text by absolute path. */
+  files?: Record<string, string>;
+  /** Paths deleted in this layer (C4). */
+  deleted?: string[];
+}
+
+/** C3: the read-only data of an image that the simulator needs. */
+export interface ImageTemplate {
+  /** The root tree of the image; deep-frozen when the module loads. */
+  fs: DirNode;
+  layers: Layer[];
+  cmd?: string[];
+  env?: string[];
+  user?: string;
+  workdir?: string;
+  /** The names of the commands that exist in the image (C5). */
+  commands?: string[];
+  prompt?: string;
+}
+
+/** C8, C9: the restart state of a container (C24: saved in `Container.restart`). */
+export interface RestartState {
+  policy: string;
+  count: number;
+  /** Time of the next start, in ms, while a restart waits. */
+  next?: number;
+}
+
+/** C10: one line of a container log, with its stream and time. */
+export interface LogLine {
+  stream: "stdout" | "stderr";
+  t: number;
+  text: string;
 }
 
 export interface Mount {
@@ -98,6 +143,13 @@ export interface Container {
   exit: number;
   logs: string[];
   stopped?: number;
+  /** C4: the writable layer and its deleted paths. Never the template. */
+  layer?: Layer;
+  restart?: RestartState;
+  /** C20: the Redis key store of the container. */
+  redis?: Record<string, string>;
+  /** C10: the log lines with stream and time (`logs` stays the text). */
+  logs2?: LogLine[];
 }
 
 export interface Network {
@@ -112,6 +164,8 @@ export interface Network {
 export interface Volume {
   name: string;
   created: number;
+  /** C4: the files of the volume (a tree of its own). */
+  root?: DirNode;
 }
 
 export interface DockerState {
