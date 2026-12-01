@@ -3,6 +3,7 @@
 import { clockNow } from "./clock";
 import type { FsNode } from "./state";
 import { get } from "./paths";
+import type { Fs } from "./fs";
 
 /** What one command gives back. `html` is the styled form of `out`. */
 export interface Res {
@@ -147,6 +148,8 @@ export function chmodStr(m: string, mode: string): string | null {
 }
 
 export function readInput(
+  fs: Fs,
+  cwd: string,
   pos: string[],
   stdin: string | null,
   cmd: string,
@@ -160,7 +163,7 @@ export function readInput(
   }
   let t = "";
   for (const p of pos) {
-    const n = get(p);
+    const n = get(fs, cwd, p);
     if (!n) return { err: `${cmd}: ${p}: No such file or directory` };
     if (n.t === "d") return { err: `${cmd}: ${p}: Is a directory` };
     t += n.x;

@@ -5,10 +5,12 @@
 // tree under `node`) still open.
 import { clockNow } from "../clock";
 import { get, split } from "../paths";
+import { stamp } from "../fs";
+import type { Fs } from "../fs";
 import { byteSize, size } from "../helpers";
 import { d as mkDir, f as mkFile } from "../state";
-import type { DirNode, FsNode } from "../state";
-import { canWrite, stamp, writeText } from "../shell/redirect";
+import type { FsNode } from "../state";
+import { writeText } from "../shell/redirect";
 import type { CmdFn, IO } from "../shell/io";
 import { mtimeOf } from "./text";
 
@@ -183,7 +185,7 @@ const tar: CmdFn = async (argv, sh, io) => {
   const toStdio = arch === null || arch === "-";
   const base = dir ? sh.abs(dir) : sh.abs(".");
   if (dir) {
-    const dn = get(base);
+    const dn = get(sh.fs, sh.cwd, base);
     if (!dn || dn.t !== "d")
       return fatal(`${dir}: Cannot open: No such file or directory`);
   }
@@ -211,7 +213,11 @@ const tar: CmdFn = async (argv, sh, io) => {
         stripped = true;
       }
       name = name.replace(/\/+$/, "");
-      const node = get(op.startsWith("/") ? op : base + "/" + op);
+      const node = get(
+        sh.fs,
+        sh.cwd,
+        op.startsWith("/") ? op : base + "/" + op,
+      );
       if (!node || name === "") {
         io.err.write(`tar: ${op}: Cannot stat: No such file or directory\n`);
         failed = true;
@@ -224,7 +230,7 @@ const tar: CmdFn = async (argv, sh, io) => {
     if (toStdio) io.out.write(text);
     else {
       const ap = sh.abs(arch as string);
-      const e = writeText(ap, text, false);
+      const e = writeText(sh.fs, ap, text, false);
       if (e) return fatal(`${arch}: Cannot open: ${e}`);
     }
     if (verbose) {
@@ -242,7 +248,7 @@ const tar: CmdFn = async (argv, sh, io) => {
   let text: string;
   if (toStdio) text = await io.in.readAll(sh);
   else {
-    const an = get(sh.abs(arch as string));
+    const an = get(sh.fs, sh.cwd, sh.abs(arch as string));
     if (!an) return fatal(`${arch}: Cannot open: No such file or directory`);
     if (an.t === "d") return fatal(`${arch}: Cannot read: Is a directory`);
     text = an.x;
@@ -289,7 +295,7 @@ const tar: CmdFn = async (argv, sh, io) => {
   }
   for (const m of members) {
     const abs = base + "/" + m.p.replace(/\/+$/, "");
-    if (!extract(m, abs, io)) code = 2;
+    if (!extract(sh.fs, sh.cwd, m, abs, io)) code = 2;
     else if (verbose) io.out.write(m.p + "\n");
   }
   if (code && !want.length)
@@ -298,50 +304,46 @@ const tar: CmdFn = async (argv, sh, io) => {
 };
 
 /** Makes one member on the file system. Returns false after it wrote an error. */
-function extract(m: Member, abs: string, io: IO): boolean {
+function extract(fs: Fs, cwd: string, m: Member, abs: string, io: IO): boolean {
   const name = m.p;
   const fail = (why: string): boolean => {
     io.err.write(`tar: ${name}: Cannot open: ${why}\n`);
     return false;
   };
-  const [par] = split(abs);
+  const [par] = split(cwd, abs);
   // make the folders above it
   const parts = par.split("/").filter(Boolean);
   let cur = "";
   for (const seg of parts) {
     cur += "/" + seg;
-    const n = get(cur);
+    const n = get(fs, cwd, cur);
     if (n) {
       if (n.t !== "d") return fail("Not a directory");
       continue;
     }
-    if (!canWrite(cur)) return fail("Permission denied");
-    const [pp, nm] = split(cur);
-    const pd = get(pp) as DirNode;
+    if (!fs.canWrite(cur)) return fail("Permission denied");
     const nd = mkDir({});
     stamp(nd);
-    pd.c[nm] = nd;
+    fs.put(cur, nd, false);
   }
-  const [pp, nm] = split(abs);
-  const pd = get(pp) as DirNode;
-  const ex = pd.c[nm];
+  const ex = get(fs, cwd, abs);
   if (m.t === "d") {
     if (ex) {
       if (ex.t !== "d") return fail("Not a directory");
       return true;
     }
-    if (!canWrite(abs)) return fail("Permission denied");
+    if (!fs.canWrite(abs)) return fail("Permission denied");
     const nd = mkDir({});
     nd.m = m.m;
     (nd as { mtime?: number }).mtime = m.mt;
-    pd.c[nm] = nd;
+    fs.put(abs, nd, false);
     return true;
   }
-  if (!canWrite(abs)) return fail("Permission denied");
+  if (!fs.canWrite(abs)) return fail("Permission denied");
   if (ex && ex.t === "d") return fail("Is a directory");
   const nf = mkFile(m.x ?? "", m.m, m.sz);
   (nf as { mtime?: number }).mtime = m.mt;
-  pd.c[nm] = nf;
+  fs.put(abs, nf, false);
   return true;
 }
 

@@ -1,10 +1,8 @@
 // Redirections, and the file helpers that the shell and the commands share:
 // permission rules, the storage cap (D21), and file times (D18). The file
 // system is shared by all contexts and is never copied (D13).
-import { clockNow } from "../clock";
-import { get, split } from "../paths";
-import { f, S } from "../state";
-import type { DirNode, FileNode } from "../state";
+import type { Fs, FsError } from "../fs";
+import type { FileNode } from "../state";
 import { Input, NullWriter } from "./io";
 import type { IO, Writer } from "./io";
 import { LIM, LimitStop } from "./limits";
@@ -13,102 +11,45 @@ import { resolvePath } from "./glob";
 
 /* ---------- file helpers (absolute paths) ---------- */
 
-/**
- * Folders where the learner may create and change files. `/var/log` stays
- * open because task 68 (`rm /var/log/crane-debug.log`) needs it.
- */
-export function canWrite(abs: string): boolean {
-  return (
-    abs === "/var/log" ||
-    abs.startsWith("/var/log/") ||
-    abs === "/tmp" ||
-    abs.startsWith("/tmp/") ||
-    abs === "/home/cadet" ||
-    abs.startsWith("/home/cadet/") ||
-    abs === "/dev/null" ||
-    abs.startsWith("/dev/fd/")
-  );
-}
-
-/** Total size of all file content, in characters (D21 counts real content). */
-export function storageUsed(): number {
-  let n = 0;
-  const walk = (d: DirNode) => {
-    for (const k in d.c) {
-      const c = d.c[k];
-      if (c.t === "d") walk(c);
-      else n += c.x.length;
-    }
-  };
-  walk(S.fs);
-  return n;
-}
-
-export type FsError =
-  | "No such file or directory"
-  | "Is a directory"
-  | "Permission denied"
-  | "No space left on device"
-  | "Not a directory";
-
-export function stamp(n: FileNode | DirNode): void {
-  (n as { mtime?: number }).mtime = clockNow();
-}
+export type { FsError };
 
 /** Reads a file. Returns the text, or the Linux error text. */
-export function readText(abs: string): { text: string } | { err: FsError } {
-  const n = get(abs);
-  if (!n) return { err: "No such file or directory" };
-  if (n.t === "d") return { err: "Is a directory" };
-  if (n.m[0] !== "r") return { err: "Permission denied" };
-  return { text: n.x };
+export function readText(
+  fs: Fs,
+  abs: string,
+): { text: string } | { err: FsError } {
+  return fs.read(abs);
 }
 
 /** Reads a file for a command: `/dev/stdin` is the input, `/dev/null` is empty. */
 export async function readPath(
+  fs: Fs,
   abs: string,
   io: IO,
 ): Promise<{ text: string } | { err: FsError }> {
   if (abs === "/dev/stdin") return { text: await io.in.readAll() };
   if (abs === "/dev/null") return { text: "" };
-  return readText(abs);
+  return readText(fs, abs);
 }
 
 /** Checks that a file can be opened for writing; creates it when it is new. */
 export function openForWrite(
+  fs: Fs,
   abs: string,
 ): { node: FileNode } | { err: FsError } {
-  const [par, name] = split(abs);
-  const dn = get(par);
-  if (!dn) return { err: "No such file or directory" };
-  if (dn.t !== "d") return { err: "Not a directory" };
-  const ex = dn.c[name];
-  if (ex && ex.t === "d") return { err: "Is a directory" };
-  if (!canWrite(abs) || (ex && ex.m[1] !== "w") || (!ex && dn.m[1] !== "w"))
-    return { err: "Permission denied" };
-  if (ex) return { node: ex };
-  const node = f("");
-  stamp(node);
-  dn.c[name] = node;
-  return { node };
+  const e = fs.write(abs, "", true, false);
+  if (e) return { err: e };
+  return { node: fs.stat(abs) as FileNode };
 }
 
 /** Writes text to a file in one step (utilities such as `tee` and `sed -i`). Returns an error or null. */
 export function writeText(
+  fs: Fs,
   abs: string,
   text: string,
   append: boolean,
 ): FsError | null {
-  const o = openForWrite(abs);
-  if ("err" in o) return o.err;
-  const old = o.node.x;
-  const next = append ? old + text : text;
-  if (storageUsed() - old.length + next.length > LIM.storage)
-    return "No space left on device";
-  o.node.x = next;
-  delete o.node.sz;
-  stamp(o.node);
-  return null;
+  return fs.write(abs, text, append);
 }
 
 /* ---------- writers that go to a file ---------- */
@@ -123,6 +64,8 @@ export class FileWriter implements Writer {
   private buf = "";
   private old: string;
   constructor(
+    private fs: Fs,
+    private abs: string,
     private node: FileNode,
     private append: boolean,
     readonly path: string,
@@ -132,17 +75,13 @@ export class FileWriter implements Writer {
     private onFail?: (msg: string) => void,
   ) {
     this.old = node.x;
-    if (!append) {
-      node.x = "";
-      delete node.sz;
-    }
+    if (!append) this.fs.write(abs, "", false, false);
   }
   write(text: string): void {
     if (this.live) {
-      if (storageUsed() + text.length <= LIM.storage) {
-        this.node.x += text;
-        delete this.node.sz;
-        stamp(this.node);
+      if (this.fs.usage() + text.length <= LIM.storage) {
+        const e = this.fs.write(this.abs, text, true);
+        if (e) this.onFail?.(`${this.path}: write error: ${e}`);
       } else
         this.onFail?.(`${this.path}: write error: No space left on device`);
       return;
@@ -152,15 +91,13 @@ export class FileWriter implements Writer {
   }
   /** Commits the text. Returns an error or null. */
   close(): FsError | null {
-    const base = this.append ? this.node.x : "";
-    const used = storageUsed() - this.node.x.length;
-    if (used + base.length + this.buf.length > LIM.storage) {
-      this.node.x = this.old;
-      return "No space left on device";
+    // The file was removed or replaced while the command ran: nothing to commit.
+    if (this.fs.stat(this.abs) !== this.node) return null;
+    const e = this.fs.write(this.abs, this.buf, this.append);
+    if (e) {
+      this.fs.write(this.abs, this.old, false, false);
+      return e;
     }
-    this.node.x = base + this.buf;
-    delete this.node.sz;
-    stamp(this.node);
     this.buf = "";
     return null;
   }
@@ -170,6 +107,8 @@ export class FileWriter implements Writer {
 
 export interface RedirHost {
   cwd: string;
+  /** The file-system view of the shell that runs the redirects. */
+  fs: Fs;
   /** Expands a redirect target to exactly one word; null on "ambiguous redirect". */
   expandTarget(w: Word): Promise<string | null>;
   expandHeredoc(w: Word): Promise<string>;
@@ -239,9 +178,11 @@ export async function applyRedirs(
     if (dev === "null") return { w: new NullWriter() };
     if (dev === "stdout") return { w: fds.get(1) as Writer };
     if (dev === "stderr") return { w: fds.get(2) as Writer };
-    const o = openForWrite(abs);
+    const o = openForWrite(host.fs, abs);
     if ("err" in o) return { err: `${path}: ${o.err}` };
     const w = new FileWriter(
+      host.fs,
+      abs,
       o.node,
       append,
       path,
@@ -309,7 +250,7 @@ export async function applyRedirs(
     if (dev === "null") fds.set(r.fd ?? 0, new Input(""));
     else if (dev === "stdin") continue;
     else {
-      const t = readText(abs);
+      const t = readText(host.fs, abs);
       if ("err" in t) return fail(`${target}: ${t.err}`);
       fds.set(r.fd ?? 0, new Input(t.text));
     }

@@ -5,8 +5,8 @@
 // tree of parser.ts, expands words (expand.ts), applies redirects
 // (redirect.ts), and runs builtins (builtins.ts) or the commands of the host
 // table. Every method that can run code returns a `Promise` (B1).
-import { nul } from "../nullmap";
 import { get } from "../paths";
+import type { Fs } from "../fs";
 import type {
   Assign,
   Case,
@@ -923,12 +923,7 @@ export class Proc {
     const n = 60 + (this.procSeq++ % 4);
     const path = `/dev/fd/${n}`;
     // The file lives in the game's file system until the command ends.
-    const root = this.fsRoot();
-    const dev = (root.c.dev ??= { t: "d", c: nul(), m: "rwxr-xr-x" });
-    if (dev.t === "d") {
-      const fd = (dev.c.fd ??= { t: "d", c: nul(), m: "rwxr-xr-x" });
-      if (fd.t === "d") fd.c[String(n)] = { t: "f", x: "", m: "rw-------" };
-    }
+    this.fs.devFd(n);
     if (dir === "<") {
       const buf = new BufWriter();
       const sub = this.ctx.copy();
@@ -940,15 +935,10 @@ export class Proc {
       } catch (e) {
         if (!(e instanceof ExitSig || e instanceof ReturnSig)) throw e;
       }
-      const node = get(path);
-      if (node && node.t === "f") node.x = buf.text;
+      const node = get(this.fs, this.cwd, path);
+      if (node && node.t === "f") this.fs.put(path, { ...node, x: buf.text });
     } else this.procFiles.push({ path, dir, script, ctx: this.ctx.copy() });
     return path;
-  }
-
-  private fsRoot() {
-    const n = get("/");
-    return n as import("../state").DirNode;
   }
 
   /** Runs `>( )` consumers and removes the /dev/fd files. */
@@ -956,7 +946,7 @@ export class Proc {
     const list = this.procFiles.splice(0);
     for (const p of list) {
       if (p.dir === ">") {
-        const node = get(p.path);
+        const node = get(this.fs, this.cwd, p.path);
         const text = node && node.t === "f" ? node.x : "";
         const c = p.ctx;
         c.io = {
@@ -981,16 +971,14 @@ export class Proc {
         }
       }
     }
-    const root = this.fsRoot();
-    const dev = root.c.dev;
-    if (dev && dev.t === "d") {
-      delete dev.c.fd;
-      if (!Object.keys(dev.c).length) delete root.c.dev;
-    }
+    this.fs.devFdClean();
   }
 
   get cwd(): string {
     return this.ctx.cwd;
+  }
+  get fs(): Fs {
+    return this.ctx.fs;
   }
   expandTarget = (w: Word): Promise<string | null> => this.ex.target(w);
   expandHeredoc = (w: Word): Promise<string> => this.ex.heredoc(w);
@@ -999,7 +987,7 @@ export class Proc {
   /** Resolves a path against the cwd of the current context. */
   abs(p: string): string {
     if (p === "~" || p.startsWith("~/"))
-      p = (this.ctx.get("HOME") ?? "/home/cadet") + p.slice(1);
+      p = (this.ctx.get("HOME") ?? this.ctx.home) + p.slice(1);
     return resolvePath(this.ctx.cwd, p);
   }
 
@@ -1926,7 +1914,7 @@ export class Proc {
   private async runPath(argv: string[], io: IO): Promise<number> {
     const path = argv[0];
     const abs = this.abs(path);
-    const node = get(abs);
+    const node = get(this.fs, this.cwd, abs);
     if (!node) {
       this.fail(`${path}: No such file or directory`);
       return 127;
@@ -1940,7 +1928,7 @@ export class Proc {
       return 126;
     }
     this.run.task.ranExec = abs.slice(abs.lastIndexOf("/") + 1);
-    const first = readText(abs);
+    const first = readText(this.fs, abs);
     if ("text" in first && first.text.startsWith("#!")) {
       const line = first.text
         .split(String.fromCharCode(10), 1)[0]
@@ -1961,7 +1949,7 @@ export class Proc {
     args: string[],
     io: IO,
   ): Promise<number> {
-    const t = readText(abs);
+    const t = readText(this.fs, abs);
     if ("err" in t) {
       this.fail(`${path}: ${t.err}`);
       return t.err === "Permission denied" ? 126 : 127;

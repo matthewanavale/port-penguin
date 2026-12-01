@@ -1598,7 +1598,7 @@ class Runtime {
     return 1;
   }
   readFile(name: string): { text: string } | null {
-    const n = get(this.sh.abs(name));
+    const n = get(this.sh.fs, this.sh.cwd, this.sh.abs(name));
     return n && n.t === "f" ? { text: n.x } : null;
   }
   bump(): void {
@@ -1624,7 +1624,7 @@ class Runtime {
       let text: string;
       if (name === "-") text = this.io.in.takeAll();
       else {
-        const n = get(this.sh.abs(name));
+        const n = get(this.sh.fs, this.sh.cwd, this.sh.abs(name));
         if (!n) {
           this.io.err.write(
             `awk: cannot open ${name} (No such file or directory)\n`,
@@ -1718,7 +1718,7 @@ class Runtime {
         void child;
         this.steps.push({ k: "pipe", argv, text: f.text });
       } else {
-        const err = writeText(this.sh.abs(name), f.text, f.append);
+        const err = writeText(this.sh.fs, this.sh.abs(name), f.text, f.append);
         if (err) this.io.err.write(`awk: cannot open "${name}" for output\n`);
       }
     }

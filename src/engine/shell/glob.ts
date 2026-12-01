@@ -1,7 +1,7 @@
 // Filename patterns (D3, last expansion but one). A pattern is a string in
 // which a backslash quotes the next character: the expander writes quoted
 // text that way.
-import { get } from "../paths";
+import type { Fs } from "../fs";
 
 export interface GlobOpts {
   extglob?: boolean;
@@ -197,10 +197,13 @@ export interface DirEntry {
 }
 
 /** Lists a folder by absolute path; null when it is not a folder. */
-export function listDir(abs: string): DirEntry[] | null {
-  const n = get(abs);
-  if (!n || n.t !== "d") return null;
-  return Object.keys(n.c).map((name) => ({ name, dir: n.c[name].t === "d" }));
+export function listDir(fs: Fs, abs: string): DirEntry[] | null {
+  const names = fs.list(abs);
+  if (!names) return null;
+  return names.map((name) => ({
+    name,
+    dir: fs.stat(abs === "/" ? "/" + name : abs + "/" + name)?.t === "d",
+  }));
 }
 
 /** Absolute path from a cwd and a path (`~` is not expanded here). */
@@ -218,7 +221,12 @@ export function resolvePath(cwd: string, p: string): string {
 const cmp = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 
 /** Expands one pattern to the sorted list of matching paths (empty when none). */
-export function globPaths(pat: string, cwd: string, o: GlobOpts): string[] {
+export function globPaths(
+  fs: Fs,
+  pat: string,
+  cwd: string,
+  o: GlobOpts,
+): string[] {
   const abs = pat.startsWith("/");
   // Split on unquoted slashes.
   const segs: string[] = [];
@@ -251,13 +259,13 @@ export function globPaths(pat: string, cwd: string, o: GlobOpts): string[] {
       if (!hasGlob(seg, o.extglob)) {
         const name = unq(seg);
         const real = resolvePath(base.real, name);
-        const n = get(real);
+        const n = fs.stat(real);
         if (!n) continue;
         if (!last && n.t !== "d") continue;
         next.push({ disp: join(base.disp, name), real });
         continue;
       }
-      const ents = listDir(base.real);
+      const ents = listDir(fs, base.real);
       if (!ents) continue;
       const re = globRegex(seg, o.extglob, o.nocaseglob);
       const dots = seg.startsWith(".") || seg.startsWith("\\.") || o.dotglob;
@@ -267,7 +275,7 @@ export function globPaths(pat: string, cwd: string, o: GlobOpts): string[] {
         .sort(cmp);
       for (const name of names) {
         const real = resolvePath(base.real, name);
-        const n = get(real);
+        const n = fs.stat(real);
         if (!last && (!n || n.t !== "d")) continue;
         next.push({ disp: join(base.disp, name), real });
       }
@@ -277,7 +285,9 @@ export function globPaths(pat: string, cwd: string, o: GlobOpts): string[] {
   }
   let out = level.map((l) => l.disp);
   if (trailing) {
-    out = level.filter((l) => get(l.real)?.t === "d").map((l) => l.disp + "/");
+    out = level
+      .filter((l) => fs.stat(l.real)?.t === "d")
+      .map((l) => l.disp + "/");
   }
   return out;
 }

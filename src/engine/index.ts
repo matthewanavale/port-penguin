@@ -561,7 +561,7 @@ export function createEngine(opts: EngineOptions): Engine {
     shell.attach(rcRun, false);
     fg = rcRun;
     const before = nul(pctx.env);
-    const text = readText(HOME + "/.bashrc");
+    const text = readText(pctx.fs, HOME + "/.bashrc");
     let reason: string | null = null;
     let marked: boolean;
     try {
@@ -957,7 +957,7 @@ export function createEngine(opts: EngineOptions): Engine {
         const sl = w.lastIndexOf("/");
         dirPart = sl >= 0 ? w.slice(0, sl + 1) : "";
         const pre = w.slice(sl + 1);
-        const dn = get(dirPart || ".");
+        const dn = get(pctx.fs, pctx.cwd, dirPart || ".");
         if (dn && dn.t === "d")
           cands = Object.keys(dn.c)
             .filter(

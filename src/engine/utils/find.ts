@@ -1,10 +1,9 @@
 // AC4: `find`. Expression tree with -o, -a, !, parentheses; tests, actions,
 // and the global options. Messages follow GNU findutils 4.9.
 import { clockNow } from "../clock";
-import { get, split } from "../paths";
+import { get } from "../paths";
 import { size } from "../helpers";
 import type { FsNode } from "../state";
-import { canWrite } from "../shell/redirect";
 import { matchPattern } from "../shell/glob";
 import { Input } from "../shell/io";
 import type { CmdFn, IO } from "../shell/io";
@@ -117,7 +116,7 @@ function parse(args: string[], sh: Proc, now: number) {
       }
       case "-newer": {
         const f = need(t);
-        const n = get(sh.abs(f));
+        const n = get(sh.fs, sh.cwd, sh.abs(f));
         if (!n) throw new FindError(`‘${f}’: No such file or directory`);
         const ref = mtimeOf(n);
         return test((e) => mtimeOf(e.node) > ref);
@@ -228,16 +227,20 @@ function parse(args: string[], sh: Proc, now: number) {
           k: "act",
           fn: (e, st) => {
             if (e.depth === 0 && e.path === ".") return true;
-            if (!canWrite(e.abs)) {
+            if (!sh.fs.canWrite(e.abs)) {
               st.io.err.write(
                 `find: cannot delete ‘${e.path}’: Permission denied\n`,
               );
               st.code = 1;
               return false;
             }
-            const [par, nm] = split(e.abs);
-            const pn = get(par);
-            if (pn && pn.t === "d") delete pn.c[nm];
+            if (sh.fs.remove(e.abs, false) !== null) {
+              st.io.err.write(
+                `find: cannot delete ‘${e.path}’: Permission denied\n`,
+              );
+              st.code = 1;
+              return false;
+            }
             return true;
           },
         };
@@ -418,7 +421,7 @@ const find: CmdFn = async (argv, sh, io) => {
   };
   for (const s of starts) {
     const abs = sh.abs(s);
-    const node = get(abs);
+    const node = get(sh.fs, sh.cwd, abs);
     if (!node) {
       io.err.write(`find: ‘${s}’: No such file or directory\n`);
       st.code = 1;

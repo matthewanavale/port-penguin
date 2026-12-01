@@ -5,8 +5,10 @@ import { HELLO, NGINX_HTML, PG_ERR } from "./content";
 import { compose } from "./compose";
 import { ago, clone, E, pf, R, table } from "./helpers";
 import type { Res } from "./helpers";
-import { get, norm } from "./paths";
-import { hex, S } from "./state";
+import { get } from "./paths";
+import { norm } from "./fs";
+import type { Fs } from "./fs";
+import { HOME, hex, S } from "./state";
 import type { Container, Image, Mount, Network, Volume } from "./state";
 
 export const REG: Record<string, string> = {
@@ -528,7 +530,7 @@ function applyFormat(obj: unknown, fmt: string): string {
   return s;
 }
 
-export function docker(args: string[]): Res {
+export function docker(args: string[], fs: Fs, cwd: string): Res {
   const sub = args[0],
     a = args.slice(1);
   if (!sub || sub === "help" || sub === "--help")
@@ -557,14 +559,14 @@ Management commands:
     return R("Docker version 27.3.1, build ce12230");
   if (sub === "container") {
     if (a[0] === "ls" || a[0] === "list")
-      return docker(["ps"].concat(a.slice(1)));
+      return docker(["ps"].concat(a.slice(1)), fs, cwd);
     if (a[0] === "prune") return prune("container", a.slice(1));
-    return docker(a);
+    return docker(a, fs, cwd);
   }
   if (sub === "image") {
-    if (a[0] === "ls" || a[0] === "list") return docker(["images"]);
+    if (a[0] === "ls" || a[0] === "list") return docker(["images"], fs, cwd);
     if (a[0] === "prune") return prune("image", a.slice(1));
-    return docker(a);
+    return docker(a, fs, cwd);
   }
   switch (sub) {
     case "pull":
@@ -619,7 +621,7 @@ Management commands:
       );
     }
     case "run":
-      return dockerRun(a);
+      return dockerRun(a, cwd);
     case "stop":
     case "start":
     case "restart":
@@ -898,9 +900,9 @@ Management commands:
       return E("Usage: docker system df | docker system prune -f");
     }
     case "build":
-      return dockerBuild(a);
+      return dockerBuild(a, fs, cwd);
     case "compose":
-      return compose(a);
+      return compose(a, fs, cwd);
     default:
       return E(
         `docker: '${sub}' is not a docker command.\nSee 'docker --help'`,
@@ -1145,14 +1147,15 @@ function prune(kind: string, a: string[]): Res {
   return R(out.join("\n"));
 }
 
-export function parseMount(spec: string): Mount | null {
+export function parseMount(spec: string, cwd: string): Mount | null {
   const [src, dst] = spec.split(":");
   if (!src || !dst) return null;
-  if (/^[/.~]/.test(src)) return { type: "bind", src: norm(src), dst: dst };
+  if (/^[/.~]/.test(src))
+    return { type: "bind", src: norm(src, cwd, HOME), dst: dst };
   return { type: "volume", name: src, dst: dst };
 }
 
-function dockerRun(a: string[]): Res {
+function dockerRun(a: string[], cwd: string): Res {
   let det = false,
     name: string | null = null,
     rm = false,
@@ -1222,7 +1225,7 @@ function dockerRun(a: string[]): Res {
   }
   const mts: Mount[] = [];
   for (const m of mounts) {
-    const pm = parseMount(m);
+    const pm = parseMount(m, cwd);
     if (!pm)
       return E(
         `docker: invalid volume spec "${m}". Use NAME:/path/in/container, like harbor-data:/data.`,
@@ -1272,12 +1275,14 @@ function dockerRun(a: string[]): Res {
 }
 
 export function buildImage(
+  fs: Fs,
+  cwd: string,
   path: string,
   tag: string | null,
 ):
   | { err: string; out?: undefined; img?: undefined }
   | { err?: undefined; out: string; img: Image } {
-  const dn = get(path);
+  const dn = get(fs, cwd, path);
   if (!dn || dn.t !== "d")
     return {
       err: `ERROR: unable to prepare context: path "${path}" not found`,
@@ -1395,7 +1400,7 @@ export function buildImage(
   return { out: out.join("\n"), img: img };
 }
 
-function dockerBuild(a: string[]): Res {
+function dockerBuild(a: string[], fs: Fs, cwd: string): Res {
   let tag: string | null = null,
     path: string | null = null;
   for (let i = 0; i < a.length; i++) {
@@ -1408,6 +1413,6 @@ function dockerBuild(a: string[]): Res {
     return E(
       'ERROR: "docker buildx build" requires exactly 1 argument.\n(Add a path at the end. Use . for this folder, like: docker build -t myapp .)',
     );
-  const r = buildImage(path, tag);
+  const r = buildImage(fs, cwd, path, tag);
   return r.err !== undefined ? E(r.err) : R(r.out);
 }

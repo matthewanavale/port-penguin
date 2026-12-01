@@ -820,7 +820,7 @@ const sed: CmdFn = async (argv, sh, io) => {
         return 1;
       }
       for (const f of files) {
-        const n = get(sh.abs(f));
+        const n = get(sh.fs, sh.cwd, sh.abs(f));
         if (!n || n.t !== "f") {
           errOut(io, "sed", `can't read ${f}: No such file or directory`);
           code = 2;
@@ -833,10 +833,10 @@ const sed: CmdFn = async (argv, sh, io) => {
             ? inPlace.replace(/\*/g, f.slice(slash + 1))
             : f.slice(slash + 1) + inPlace;
           const bp = b.includes("/") ? b : f.slice(0, slash + 1) + b;
-          const w = writeText(sh.abs(bp), n.x, false);
+          const w = writeText(sh.fs, sh.abs(bp), n.x, false);
           if (w) errOut(io, "sed", `cannot rename ${f}: ${w}`);
         }
-        const w = writeText(sh.abs(f), r.out, false);
+        const w = writeText(sh.fs, sh.abs(f), r.out, false);
         if (w) {
           errOut(io, "sed", `couldn't open temporary file ${f}: ${w}`);
           code = 4;
@@ -853,7 +853,7 @@ const sed: CmdFn = async (argv, sh, io) => {
         texts.push(await io.in.readAll(sh));
         continue;
       }
-      const n = get(sh.abs(f));
+      const n = get(sh.fs, sh.cwd, sh.abs(f));
       if (n && n.t === "d") {
         errOut(io, "sed", `couldn't edit ${f}: not a regular file`);
         code = 4;

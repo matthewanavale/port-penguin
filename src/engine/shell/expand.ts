@@ -107,7 +107,7 @@ export class Expander {
             .join("");
           const ext = this.opt("extglob");
           if (!this.opt("noglob") && hasGlob(pat, ext)) {
-            const m = globPaths(pat, this.ctx.cwd, {
+            const m = globPaths(this.ctx.fs, pat, this.ctx.cwd, {
               extglob: ext,
               dotglob: this.opt("dotglob"),
               nocaseglob: this.opt("nocaseglob"),
@@ -300,6 +300,7 @@ export class Expander {
     if (user === "") return this.ctx.get("HOME") ?? "";
     if (user === "+") return this.ctx.get("PWD") ?? this.ctx.cwd;
     if (user === "-") return this.ctx.get("OLDPWD") ?? null;
+    if (user === this.ctx.user) return this.ctx.home;
     if (user === "cadet") return "/home/cadet";
     if (user === "root") return "/root";
     return null;

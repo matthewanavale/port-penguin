@@ -2,7 +2,8 @@
 // 5e96ce5. The task text, the checks, and the order must not change.
 import { findImg, findNet, makeContainer, pull } from "./docker";
 import type { Ctx } from "./shell/io";
-import { get, getDir } from "./paths";
+import { get } from "./paths";
+import { hostFs } from "./fs";
 import { f, HOME, S } from "./state";
 import type { FileNode, Image } from "./state";
 
@@ -52,7 +53,7 @@ const running = (n: string) => {
   const x = ct(n);
   return !!x && x.status === "running";
 };
-const node = (p: string) => get(p);
+const node = (p: string) => get(hostFs, S.cwd, p);
 export const M: Mission[] = [
   /* 1. Getting around */
   {
@@ -917,16 +918,20 @@ export const M: Mission[] = [
     goal: "Free up the disk.",
     hint: "`df -h` confirms it, `du -sh /var/log/*` finds the culprit, `rm /var/log/crane-debug.log` fixes it",
     setup: () => {
-      if (!get("/var/log/crane-debug.log"))
-        getDir("/var/log").c["crane-debug.log"] = f(
-          "DEBUG crane-2 tick\nDEBUG crane-2 tick\nDEBUG crane-2 tick\n",
-          "rw-r--r--",
-          16.4 * 1024 ** 3,
+      if (!get(hostFs, S.cwd, "/var/log/crane-debug.log"))
+        hostFs.put(
+          "/var/log/crane-debug.log",
+          f(
+            "DEBUG crane-2 tick\nDEBUG crane-2 tick\nDEBUG crane-2 tick\n",
+            "rw-r--r--",
+            16.4 * 1024 ** 3,
+          ),
+          false,
         );
     },
     alert: "📟 Pager: “Disk usage at 95% on port-penguin.”",
     check: () => {
-      const n = get("/var/log/crane-debug.log");
+      const n = get(hostFs, S.cwd, "/var/log/crane-debug.log");
       return !n || !(n as FileNode).sz;
     },
     learn: ["df -h → du -sh * → rm", "Track down what fills a disk"],

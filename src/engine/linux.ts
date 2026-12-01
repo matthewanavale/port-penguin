@@ -13,10 +13,12 @@ import { esc, nameHTML, table } from "./helpers";
 import type { Res } from "./helpers";
 import { MAN } from "./man";
 import { M } from "./missions";
-import { cwd as pathCwd, get, withCwd } from "./paths";
+import { get } from "./paths";
+import { stamp } from "./fs";
+import type { Fs } from "./fs";
 import { sha256 } from "./sha256";
 import { nul } from "./nullmap";
-import { d, f, HOME, HOST, S, nulTree } from "./state";
+import { f, HOME, HOST, S, nulTree } from "./state";
 import type { DirNode, FileNode, FsNode, Image } from "./state";
 import { BUILTINS, signalJob, signalName } from "./shell/builtins";
 import type { Context } from "./shell/context";
@@ -26,13 +28,7 @@ import type { CmdFn, Host, IO } from "./shell/io";
 import { LIM } from "./shell/limits";
 import { streamLines } from "./shell/stream";
 import { SIGNALS } from "./shell/sched";
-import {
-  canWrite,
-  readPath,
-  stamp,
-  storageUsed,
-  writeText,
-} from "./shell/redirect";
+import { readPath, writeText } from "./shell/redirect";
 import type { FsError } from "./shell/redirect";
 import { DATE_CMDS, parseDate, parseTouchT } from "./utils/date";
 import { CRON_CMDS } from "./utils/cron";
@@ -85,9 +81,9 @@ const blocksK = (n: FsNode): number =>
   n.t === "d" ? 4 : Math.max(1, Math.ceil(sizeOf(n) / 4096)) * 4;
 
 /** Who owns a path: `cadet` in the home folder and below /tmp, else `root`. */
-function ownerOf(abs: string): "cadet" | "root" {
+function ownerOf(abs: string, user = "cadet"): string {
   return abs === HOME || abs.startsWith(HOME + "/") || abs.startsWith("/tmp/")
-    ? "cadet"
+    ? user
     : "root";
 }
 
@@ -119,11 +115,13 @@ function lookup(sh: Proc, p: string): Found | Missing {
   // The device files that redirects know: they are not in the tree.
   if (/^\/dev\/(null|stdin|stdout|stderr)$/.test(abs))
     return { abs, node: f("", "rw-rw-rw-") };
-  let node: FsNode = S.fs;
+  let node = sh.fs.stat("/") as FsNode;
   const parts = abs.split("/").filter(Boolean);
+  let cur = "";
   for (const part of parts) {
     if (node.t !== "d") return { abs, err: "Not a directory" };
-    const next: FsNode | undefined = node.c[part];
+    cur += "/" + part;
+    const next = sh.fs.stat(cur);
     if (!next) return { abs, err: "No such file or directory" };
     node = next;
   }
@@ -201,7 +199,7 @@ async function readFileArg(
     errOut(io, cmd, how(r.err));
     return null;
   }
-  const got = await readPath(r.abs, io);
+  const got = await readPath(sh.fs, r.abs, io);
   if ("err" in got) {
     errOut(io, cmd, how(got.err));
     return null;
@@ -211,6 +209,7 @@ async function readFileArg(
 
 /** Writes a file for a command; writes the error line on failure. */
 function writeFileArg(
+  fs: Fs,
   cmd: string,
   io: IO,
   abs: string,
@@ -219,7 +218,7 @@ function writeFileArg(
   append = false,
 ): boolean {
   if (abs === "/dev/null") return true;
-  const e = writeText(abs, text, append);
+  const e = writeText(fs, abs, text, append);
   if (e) {
     errOut(io, cmd, `${name}: ${e}`);
     return false;
@@ -306,6 +305,9 @@ interface LsOpts {
   inode: boolean;
   blocks: boolean;
   numeric: boolean;
+  /** The identity of the shell: the owner of what it may change. */
+  user: string;
+  uid: number;
   tty: boolean;
   color: boolean;
 }
@@ -408,10 +410,10 @@ function listing(list: Ent[], o: LsOpts, dirTotal: boolean): Cell[] {
   if (o.format === "long") {
     const rows = list.map((e) => {
       const own = o.numeric
-        ? ownerOf(e.abs) === "cadet"
-          ? "1000"
+        ? ownerOf(e.abs, o.user) === o.user
+          ? String(o.uid)
           : "0"
-        : ownerOf(e.abs);
+        : ownerOf(e.abs, o.user);
       return {
         mode: modeText(e.node),
         links: String(linkCount(e.abs, e.node)),
@@ -500,6 +502,8 @@ const ls: CmdFn = (argv0, sh, io) => {
     inode: false,
     blocks: false,
     numeric: false,
+    user: sh.ctx.user,
+    uid: sh.ctx.uid,
     tty: io.out.tty && sh.promptLevel(),
     color: false,
   };
@@ -615,7 +619,7 @@ const ls: CmdFn = (argv0, sh, io) => {
     const names = Object.keys(node.c);
     if (o.all) {
       kids.push({ name: ".", abs: dir.abs, node });
-      const par = get(parentOf(dir.abs));
+      const par = get(sh.fs, sh.cwd, parentOf(dir.abs));
       kids.push({
         name: "..",
         abs: parentOf(dir.abs),
@@ -850,7 +854,7 @@ function headTail(which: "head" | "tail"): CmdFn {
           }
           continue;
         }
-        const got = await readPath(f1.abs, io);
+        const got = await readPath(sh.fs, f1.abs, io);
         if ("err" in got) {
           errOut(io, which, `cannot open ${q(name)} for reading: ${got.err}`);
           code = 1;
@@ -1016,7 +1020,7 @@ const wc: CmdFn = async (argv, sh, io) => {
         code = 1;
         continue;
       }
-      const got = await readPath(f1.abs, io);
+      const got = await readPath(sh.fs, f1.abs, io);
       if ("err" in got) {
         errOut(io, "wc", `${name}: ${got.err}`);
         code = 1;
@@ -1315,7 +1319,7 @@ const sort: CmdFn = async (argv, sh, io) => {
   const o = r.val("o");
   if (o !== undefined) {
     const abs = sh.abs(o);
-    if (!writeFileArg("sort", io, abs, o, res)) return 2;
+    if (!writeFileArg(sh.fs, "sort", io, abs, o, res)) return 2;
     return code;
   }
   io.out.write(res);
@@ -1406,7 +1410,7 @@ const uniq: CmdFn = async (argv, sh, io) => {
     .join("");
   if (r.rest[1] !== undefined) {
     const abs = sh.abs(r.rest[1]);
-    return writeFileArg("uniq", io, abs, r.rest[1], out) ? 0 : 1;
+    return writeFileArg(sh.fs, "uniq", io, abs, r.rest[1], out) ? 0 : 1;
   }
   io.out.write(out);
   return 0;
@@ -1699,7 +1703,7 @@ function grepCmd(forced: "E" | "F" | null, label: string): CmdFn {
           code = 2;
         }
       } else if (f1.node.t === "f") {
-        const got = await readPath(f1.abs, io);
+        const got = await readPath(sh.fs, f1.abs, io);
         if ("err" in got) {
           if (!silent) errOut(io, label, `${name}: ${got.err}`);
           code = 2;
@@ -1977,8 +1981,8 @@ const cloneNode = (n: FsNode): FsNode =>
   nulTree(JSON.parse(JSON.stringify(n)) as FsNode);
 
 /** Checks that `abs` may get a new or removed entry: its folder is writable. */
-const folderWritable = (abs: string): boolean =>
-  canWrite(parentOf(abs) === "/" ? "/" : parentOf(abs) + "/x");
+const folderWritable = (fs: Fs, abs: string): boolean =>
+  fs.canWrite(parentOf(abs) === "/" ? "/" : parentOf(abs) + "/x");
 
 const missingOperand = (io: IO, cmd: string): number => {
   usageError(io, cmd, "missing operand");
@@ -1995,7 +1999,7 @@ const mkdir: CmdFn = (argv, sh, io) => {
   if (!r.rest.length) return missingOperand(io, "mkdir");
   let code = 0;
   const make = (abs: string, shown: string): boolean => {
-    const par = get(parentOf(abs));
+    const par = get(sh.fs, sh.cwd, parentOf(abs));
     if (!par || par.t !== "d") {
       errOut(
         io,
@@ -2008,7 +2012,7 @@ const mkdir: CmdFn = (argv, sh, io) => {
       errOut(io, "mkdir", `cannot create directory ${qc(shown)}: File exists`);
       return false;
     }
-    if (!folderWritable(abs)) {
+    if (!folderWritable(sh.fs, abs)) {
       errOut(
         io,
         "mkdir",
@@ -2016,10 +2020,7 @@ const mkdir: CmdFn = (argv, sh, io) => {
       );
       return false;
     }
-    const nd = d({});
-    stamp(nd);
-    par.c[baseOf(abs)] = nd;
-    stamp(par);
+    sh.fs.mkdir(abs);
     if (r.has("v")) io.out.write(`mkdir: created directory ${qc(shown)}\n`);
     return true;
   };
@@ -2033,7 +2034,7 @@ const mkdir: CmdFn = (argv, sh, io) => {
     let cur = "";
     for (let i = 0; i < parts.length; i++) {
       cur += "/" + parts[i];
-      const n = get(cur);
+      const n = get(sh.fs, sh.cwd, cur);
       if (n && n.t === "d") continue;
       if (n) {
         errOut(
@@ -2070,12 +2071,10 @@ const rmdir: CmdFn = (argv, sh, io) => {
     if (!isFound(f1)) fail(f1.err);
     else if (f1.node.t !== "d") fail("Not a directory");
     else if (Object.keys(f1.node.c).length) fail("Directory not empty");
-    else if (!folderWritable(f1.abs) || f1.abs === "/")
+    else if (!folderWritable(sh.fs, f1.abs) || f1.abs === "/")
       fail("Permission denied");
     else {
-      const par = get(parentOf(f1.abs)) as DirNode;
-      delete par.c[baseOf(f1.abs)];
-      stamp(par);
+      sh.fs.remove(f1.abs);
       if (r.has("v")) io.out.write(`rmdir: removing directory, ${q(p)}\n`);
     }
   }
@@ -2124,31 +2123,28 @@ const touch: CmdFn = (argv, sh, io) => {
   for (const p of r.rest) {
     const f1 = lookup(sh, p);
     if (isFound(f1)) {
-      if (ownerOf(f1.abs) !== "cadet") {
+      if (ownerOf(f1.abs, sh.ctx.user) !== sh.ctx.user) {
         errOut(io, "touch", `setting times of ${q(p)}: Permission denied`);
         code = 1;
         continue;
       }
-      f1.node.mtime = when;
+      sh.fs.create(f1.abs, when);
       continue;
     }
     if (r.has("c")) continue;
     const abs = f1.abs;
-    const par = get(parentOf(abs));
+    const par = get(sh.fs, sh.cwd, parentOf(abs));
     if (f1.err === "Not a directory" || !par || par.t !== "d") {
       errOut(io, "touch", `cannot touch ${q(p)}: ${f1.err}`);
       code = 1;
       continue;
     }
-    if (!folderWritable(abs)) {
+    if (!folderWritable(sh.fs, abs)) {
       errOut(io, "touch", `cannot touch ${q(p)}: Permission denied`);
       code = 1;
       continue;
     }
-    const nf = f("");
-    nf.mtime = when;
-    par.c[baseOf(abs)] = nf;
-    stamp(par);
+    sh.fs.create(abs, when);
   }
   return code;
 };
@@ -2171,7 +2167,7 @@ const rm: CmdFn = (argv, sh, io) => {
   const rec = r.has("r") || r.has("R");
   let code = 0;
   const kill = (abs: string, shown: string, top: boolean): void => {
-    const n = get(abs) as FsNode;
+    const n = get(sh.fs, sh.cwd, abs) as FsNode;
     if (n.t === "d") {
       if (!rec && !(r.has("d") && top)) {
         errOut(io, "rm", `cannot remove ${q(shown)}: Is a directory`);
@@ -2188,16 +2184,14 @@ const rm: CmdFn = (argv, sh, io) => {
         return;
       }
     }
-    if (!(get(abs) as FsNode | null)) return;
+    if (!(get(sh.fs, sh.cwd, abs) as FsNode | null)) return;
     if (n.t === "d" && Object.keys(n.c).length) return;
-    if (!folderWritable(abs)) {
+    if (!folderWritable(sh.fs, abs)) {
       errOut(io, "rm", `cannot remove ${q(shown)}: Permission denied`);
       code = 1;
       return;
     }
-    const par = get(parentOf(abs)) as DirNode;
-    delete par.c[baseOf(abs)];
-    stamp(par);
+    sh.fs.remove(abs);
     if (r.has("v"))
       io.out.write(`removed ${n.t === "d" ? "directory " : ""}${q(shown)}\n`);
   };
@@ -2315,7 +2309,7 @@ function copyMove(kind: "cp" | "mv"): CmdFn {
         code = 1;
         continue;
       }
-      const par = get(parentOf(target));
+      const par = get(sh.fs, sh.cwd, parentOf(target));
       if (!par || par.t !== "d") {
         errOut(
           io,
@@ -2348,8 +2342,8 @@ function copyMove(kind: "cp" | "mv"): CmdFn {
         continue;
       }
       if (
-        !folderWritable(target) ||
-        (kind === "mv" && !folderWritable(s.abs))
+        !folderWritable(sh.fs, target) ||
+        (kind === "mv" && !folderWritable(sh.fs, s.abs))
       ) {
         errOut(
           io,
@@ -2375,7 +2369,7 @@ function copyMove(kind: "cp" | "mv"): CmdFn {
         };
         sum(copy);
         const old = ex && ex.t === "f" ? ex.x.length : 0;
-        if (storageUsed() - old + add > LIM.storage) {
+        if (sh.fs.usage() - old + add > LIM.storage) {
           errOut(
             io,
             "cp",
@@ -2384,14 +2378,8 @@ function copyMove(kind: "cp" | "mv"): CmdFn {
           code = 1;
           continue;
         }
-        par.c[baseOf(target)] = copy;
-      } else {
-        const sp = get(parentOf(s.abs)) as DirNode;
-        delete sp.c[baseOf(s.abs)];
-        par.c[baseOf(target)] = s.node;
-        stamp(sp);
-      }
-      stamp(par);
+        sh.fs.put(target, copy);
+      } else sh.fs.rename(s.abs, target);
       if (r.has("v"))
         io.out.write(
           kind === "cp"
@@ -2507,7 +2495,7 @@ const chmod: CmdFn = (argv, sh, io) => {
   let code = 0;
   const set = (n: FsNode, abs: string, shown: string): void => {
     const nm = applyMode(n.m, mode as string, n.t === "d") as string;
-    if (ownerOf(abs) !== "cadet") {
+    if (ownerOf(abs, sh.ctx.user) !== sh.ctx.user) {
       errOut(
         io,
         "chmod",
@@ -2516,7 +2504,7 @@ const chmod: CmdFn = (argv, sh, io) => {
       code = 1;
       return;
     }
-    n.m = nm;
+    sh.fs.chmod(abs, nm);
     if (r.has("R") && n.t === "d")
       for (const k of Object.keys(n.c).sort())
         set(n.c[k], joinPath(abs, k), joinPath(shown, k));
@@ -2571,8 +2559,8 @@ const stat: CmdFn = (argv, sh, io) => {
       continue;
     }
     const n = f1.node;
-    const own = ownerOf(f1.abs);
-    const uid = own === "cadet" ? 1000 : 0;
+    const own = ownerOf(f1.abs, sh.ctx.user);
+    const uid = own === sh.ctx.user ? sh.ctx.uid : 0;
     const t = mtimeMs(n);
     if (fmt !== undefined) {
       const out = fmt.replace(/%([a-zA-Z%])/g, (_m, c: string) => {
@@ -2705,7 +2693,7 @@ const df: CmdFn = (argv, sh, io) => {
   (function walk(n: FsNode) {
     if (n.t === "d") for (const k in n.c) walk(n.c[k]);
     else used += n.sz ?? n.x.length;
-  })(S.fs);
+  })(sh.fs.stat("/") as DirNode);
   const total = 59 * 1024 ** 3;
   const pct = Math.min(100, Math.ceil((used / total) * 100));
   const h = r.has("h");
@@ -3204,10 +3192,13 @@ const tree: CmdFn = (argv, sh, io) => {
   return 0;
 };
 
-const whoami: CmdFn = (_a, _s, io) => line(io, "cadet");
+const whoami: CmdFn = (_a, sh, io) => line(io, sh.ctx.user);
 const hostname: CmdFn = (_a, _s, io) => line(io, HOST);
-const id: CmdFn = (_a, _s, io) =>
-  line(io, "uid=1000(cadet) gid=1000(cadet) groups=1000(cadet)");
+const id: CmdFn = (_a, sh, io) =>
+  line(
+    io,
+    `uid=${sh.ctx.uid}(${sh.ctx.user}) gid=${sh.ctx.uid}(${sh.ctx.user}) groups=${sh.ctx.uid}(${sh.ctx.user})`,
+  );
 
 const ps: CmdFn = (argv, sh, io) => {
   const args = argv.slice(1);
@@ -3378,9 +3369,9 @@ const curl: CmdFn = (argv, _sh, io) => {
 
 /** Docker and compose keep their run-1 code; the shell's cwd reaches it (D13). */
 const dockerCmd: CmdFn = (argv, sh, io) =>
-  withCwd(sh.ctx.cwd, () => emit(docker(argv.slice(1)), io));
+  emit(docker(argv.slice(1), sh.ctx.fs, sh.ctx.cwd), io);
 const composeCmd: CmdFn = (argv, sh, io) =>
-  withCwd(sh.ctx.cwd, () => emit(compose(argv.slice(1)), io));
+  emit(compose(argv.slice(1), sh.ctx.fs, sh.ctx.cwd), io);
 
 /* ---------- the table ---------- */
 
@@ -3472,7 +3463,6 @@ export function createHost(extra: {
   };
 }
 
-void pathCwd;
 void f;
 void LIM;
 void sha256;

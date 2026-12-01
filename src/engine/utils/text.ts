@@ -111,7 +111,7 @@ export async function readOperand(
   io: IO,
 ): Promise<string | null> {
   if (name === "-") return await io.in.readAll(sh);
-  const r = await readPath(sh.abs(name), io);
+  const r = await readPath(sh.fs, sh.abs(name), io);
   if ("err" in r) {
     errOut(io, cmd, `${name}: ${r.err}`);
     return null;
@@ -505,7 +505,7 @@ const tee: CmdFn = async (argv, sh, io) => {
     )
       continue;
     const abs = sh.abs(name);
-    const e = writeText(abs, "", append);
+    const e = writeText(sh.fs, abs, "", append);
     if (e) {
       errOut(io, "tee", `${name}: ${e}`);
       code = 1;
@@ -520,7 +520,7 @@ const tee: CmdFn = async (argv, sh, io) => {
       else if (name === "/dev/stderr") io.err.write(text);
     }
     for (let i = files.length - 1; i >= 0; i--) {
-      const e = writeText(files[i].abs, text, true);
+      const e = writeText(sh.fs, files[i].abs, text, true);
       if (e) {
         errOut(io, "tee", `${files[i].name}: ${e}`);
         code = 1;
@@ -973,7 +973,7 @@ const diff: CmdFn = async (argv, sh, io) => {
     const t = await readOperand("diff", n, sh, io);
     if (t === null) return 2;
     texts.push(t);
-    const node = n === "-" ? null : get(sh.abs(n));
+    const node = n === "-" ? null : get(sh.fs, sh.cwd, sh.abs(n));
     mt.push(node ? mtimeOf(node) || clockNow() : clockNow());
   }
   if (texts[0] === texts[1]) return 0;
@@ -1144,7 +1144,7 @@ function sumCmd(name: string, hash: (s: string) => string): CmdFn {
       for (const line of splitLines(text)) {
         const m = /^([0-9a-fA-F]+)  ?\*?(.*)$/.exec(line);
         if (!m) continue;
-        const r = await readPath(sh.abs(m[2]), io);
+        const r = await readPath(sh.fs, sh.abs(m[2]), io);
         if ("err" in r) {
           errOut(io, name, `${m[2]}: ${r.err}`);
           io.out.write(`${m[2]}: FAILED open or read\n`);

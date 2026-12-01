@@ -16,7 +16,8 @@ import {
 } from "./docker";
 import { ago, E, R, table } from "./helpers";
 import type { Res } from "./helpers";
-import { base, cwd, get } from "./paths";
+import { base, get } from "./paths";
+import type { Fs } from "./fs";
 import { S } from "./state";
 import type { Container, Image, Mount } from "./state";
 
@@ -83,7 +84,7 @@ export function parseYaml(txt: string): Yaml {
 /** A YAML value read as a map. The legacy code read fields off any value. */
 const asMap = (v: Yaml | undefined): YamlMap => (v || {}) as YamlMap;
 
-export function compose(a: string[]): Res {
+export function compose(a: string[], fs: Fs, cwd: string): Res {
   let args = a.slice();
   let file: string | null = null;
   while (args[0] && args[0][0] === "-") {
@@ -99,11 +100,11 @@ export function compose(a: string[]): Res {
       "Usage:  docker compose COMMAND\n\n  up -d     Create and start the whole stack in the background\n  ps        List the stack’s containers\n  logs      Show output from all services\n  down      Stop and remove containers and networks (-v also volumes)",
     );
   const fn = file
-    ? get(file)
-    : get("docker-compose.yml") ||
-      get("compose.yaml") ||
-      get("compose.yml") ||
-      get("docker-compose.yaml");
+    ? get(fs, cwd, file)
+    : get(fs, cwd, "docker-compose.yml") ||
+      get(fs, cwd, "compose.yaml") ||
+      get(fs, cwd, "compose.yml") ||
+      get(fs, cwd, "docker-compose.yaml");
   if (!fn || fn.t !== "f")
     return E(
       "no configuration file provided: not found\n(cd into a folder that has a docker-compose.yml first)",
@@ -118,7 +119,7 @@ export function compose(a: string[]): Res {
     return E("validating docker-compose.yml: services must be a mapping");
   const conf = cfg;
   const proj =
-    base(cwd())
+    base(cwd, cwd)
       .toLowerCase()
       .replace(/[^a-z0-9_-]/g, "") || "default";
   const svcs = conf.services as YamlMap;
@@ -175,6 +176,8 @@ export function compose(a: string[]): Res {
         img = findImg(tag);
         if (!img || rebuild) {
           const b = buildImage(
+            fs,
+            cwd,
             typeof s.build === "string" ? s.build : ".",
             tag,
           );
@@ -219,7 +222,7 @@ export function compose(a: string[]): Res {
       const vols = conf.volumes;
       const mts = (Array.isArray(s.volumes) ? (s.volumes as string[]) : [])
         .map((v) => {
-          const pm = parseMount(v);
+          const pm = parseMount(v, cwd);
           if (
             pm &&
             pm.type === "volume" &&

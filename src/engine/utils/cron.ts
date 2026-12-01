@@ -146,7 +146,7 @@ const crontab: CmdFn = async (argv, sh, io) => {
   let text: string;
   if (file === "-") text = await io.in.readAll(sh);
   else {
-    const n = get(sh.abs(file));
+    const n = get(sh.fs, sh.cwd, sh.abs(file));
     if (!n || n.t !== "f") {
       io.err.write(`${file}: No such file or directory\n`);
       return 1;

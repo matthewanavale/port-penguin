@@ -453,8 +453,8 @@ const printf: Builtin = (sh, argv, io) => {
 export function unaryTest(sh: Proc, flag: string, a: string): boolean {
   if (flag === "-nt" || flag === "-ot" || flag === "-ef") {
     const [l, r] = a.split("\0");
-    const x = get(sh.abs(l));
-    const y = get(sh.abs(r));
+    const x = get(sh.fs, sh.cwd, sh.abs(l));
+    const y = get(sh.fs, sh.cwd, sh.abs(r));
     const t = (n: typeof x) =>
       n ? ((n as { mtime?: number }).mtime ?? 0) : -1;
     if (flag === "-ef") return !!x && !!y && sh.abs(l) === sh.abs(r);
@@ -480,7 +480,7 @@ export function unaryTest(sh: Proc, flag: string, a: string): boolean {
       return !!sh.ctx.options[a];
   }
   if (a === "") return false;
-  const n = get(sh.abs(a));
+  const n = get(sh.fs, sh.cwd, sh.abs(a));
   if (!n) return false;
   switch (flag) {
     case "-e":
@@ -701,7 +701,7 @@ const cd: Builtin = (sh, argv, io) => {
   }
   if (target === "") return 0;
   const abs = sh.abs(target);
-  const n = get(abs);
+  const n = get(sh.fs, sh.cwd, abs);
   if (!n) {
     sh.fail(`cd: ${target}: No such file or directory`);
     return 1;
@@ -1255,7 +1255,7 @@ const source: Builtin = async (sh, argv) => {
     return 2;
   }
   const path = argv[1];
-  const t = readText(sh.abs(path));
+  const t = readText(sh.fs, sh.abs(path));
   if ("err" in t) {
     sh.fail(`${path}: ${t.err}`);
     return 1;
@@ -1440,7 +1440,7 @@ const bash: Builtin = async (sh, argv, io) => {
   }
   const path = argv[i++];
   const abs = sh.abs(path);
-  const t = readText(abs);
+  const t = readText(sh.fs, abs);
   if ("err" in t) {
     sh.err.write(`${name}: ${path}: ${t.err}
 `);

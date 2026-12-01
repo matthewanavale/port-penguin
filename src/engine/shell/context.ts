@@ -4,6 +4,8 @@ import { clockNow } from "../clock";
 import { nul } from "../nullmap";
 import { LimitStop, LIM } from "./limits";
 import type { IO } from "./io";
+import { hostFs } from "../fs";
+import type { Fs } from "../fs";
 
 export type ArrayValue = (string | undefined)[];
 
@@ -82,6 +84,12 @@ export class Context {
   /** Depth of `source` in this context (`return` is allowed in it). */
   sourceDepth = 0;
   seconds = clockNow();
+  /** The file-system view of this shell (C2). A host shell has the host view. */
+  fs: Fs = hostFs;
+  /** The identity of this shell (C31): `cadet` or `root`. */
+  user = "cadet";
+  uid = 1000;
+  home = HOME;
 
   protected _cwd = HOME;
   protected _oldpwd = HOME;
@@ -131,6 +139,10 @@ export class Context {
     c.noErr = this.noErr;
     c.sourceDepth = this.sourceDepth;
     c.seconds = this.seconds;
+    c.fs = this.fs;
+    c.user = this.user;
+    c.uid = this.uid;
+    c.home = this.home;
     c.cwd = this.cwd;
     c.oldpwd = this.oldpwd;
     c.lastCode = this.lastCode;
@@ -144,6 +156,10 @@ export class Context {
       c.env[k] = v;
       c.exported.add(k);
     }
+    c.fs = this.fs;
+    c.user = this.user;
+    c.uid = this.uid;
+    c.home = this.home;
     c.cwd = this.cwd;
     c.oldpwd = this.oldpwd;
     c.seconds = this.seconds;
@@ -186,10 +202,10 @@ export class Context {
       case "OLDPWD":
         return this.oldpwd === "" ? undefined : this.oldpwd;
       case "HOME":
-        return HOME;
+        return this.home;
       case "USER":
       case "LOGNAME":
-        return "cadet";
+        return this.user;
       case "SHELL":
         return "/bin/bash";
       case "PATH":
@@ -200,7 +216,7 @@ export class Context {
         return HOST;
       case "UID":
       case "EUID":
-        return "1000";
+        return String(this.uid);
       case "PPID":
         return "1";
       case "BASH_VERSION":
